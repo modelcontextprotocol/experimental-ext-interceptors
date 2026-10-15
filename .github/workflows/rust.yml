@@ -1,0 +1,53 @@
+name: Rust CI
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-lint:
+    name: "Linting"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Check formatting
+        run: |
+          cd rust/sdk
+          cargo +stable fmt --all -- --check
+      - name: Run Clippy
+        run: |
+          cd rust/sdk
+          cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+
+  rust-test:
+    name: "Unit Tests"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust-version: ["1.88.0", "stable"]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+      - name: Set up Rust
+        env:
+          RUST_VERSION: ${{ matrix.rust-version }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+      - name: Run tests
+        env:
+          RUST_VERSION: ${{ matrix.rust-version }}
+        run: |
+          cd rust/sdk
+          cargo +"$RUST_VERSION" test --locked --all-targets
