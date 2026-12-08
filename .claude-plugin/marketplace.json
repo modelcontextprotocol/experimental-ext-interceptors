@@ -1,0 +1,12 @@
+{
+  "name": "ext-interceptors",
+  "description": "Claude Code integrations from the MCP Interceptors Working Group (experimental).",
+  "owner": { "name": "MCP Interceptors Working Group" },
+  "plugins": [
+    {
+      "name": "mcp-interceptors",
+      "source": "./claude-code/mcp-interceptors",
+      "description": "Experimental: runs SEP-2624 interceptors around the MCP tool calls Claude Code makes."
+    }
+  ]
+}
