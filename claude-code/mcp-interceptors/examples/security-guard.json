@@ -1,8 +1,8 @@
 {
   // The "Security Guard" interceptor server from the C# WhyInterceptorsDemo, started over stdio.
   // Build it first: dotnet build (from csharp/sdk).
-  // A relative "command" path and "cwd" resolve against this file's folder, and each server
-  // starts in that folder, so the relative paths in "args" do too.
+  // A "command" that names a directory and "cwd" resolve against this file's folder, and each
+  // server starts in that folder, so the relative paths in "args" do too.
   "interceptorServers": {
     "security-guard": {
       "command": "dotnet",

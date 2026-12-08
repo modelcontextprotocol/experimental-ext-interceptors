@@ -4,11 +4,10 @@
 // Claude Code is the invoker; the interceptors run out of process, on interceptor servers.
 import type { Register } from 'claude-code'
 import { InterceptorServer, type Host } from './client'
-import { parseConfig, type Config } from './config'
+import { isRecord, parseConfig, resolvePath, type Config } from './config'
 import { runPhase, type Outcome } from './engine'
 
 type Content = { type: string; text?: string; [field: string]: unknown }
-type CallToolResult = { content: Content[]; isError: boolean }
 type Runtime = { config: Config; servers: InterceptorServer[] }
 
 const DEFAULT_CONFIG = '.claude/mcp-interceptors.json'
@@ -20,8 +19,10 @@ export const register: Register = (on, options) => {
   /** The config named by MCP_INTERCEPTORS_CONFIG, else the plugin option, else the project's own file. */
   const load = (host: Host): Promise<Runtime | undefined> => {
     runtime ??= (async () => {
-      const path = (await host.env()) || String(options.config ?? '') || ((await host.exists(DEFAULT_CONFIG)) ? DEFAULT_CONFIG : '')
-      if (path === '') return undefined
+      const named = (await host.env()) || String(options.config ?? '') || ((await host.exists(DEFAULT_CONFIG)) ? DEFAULT_CONFIG : '')
+      if (named === '') return undefined
+      // Absolute, so that the paths the config resolves against its own folder are absolute too.
+      const path = resolvePath(await host.cwd(), named)
       const config = parseConfig(await host.readFile(path), path)
       return { config, servers: Object.entries(config.servers).map(([name, spec]) => new InterceptorServer(name, spec)) }
     })()
@@ -37,8 +38,10 @@ export const register: Register = (on, options) => {
       open: request => $.process.open(request),
       send: (token, text) => $.process.send({ token, text }),
       read: token => $.process.read({ token }),
+      close: token => $.process.close({ token }),
       after: (ms, fn) => $.clock.after(ms, fn),
       sessionId: () => $.session.id(),
+      cwd: () => $.session.cwd(),
       env: () => $.env.get('MCP_INTERCEPTORS_CONFIG'),
       exists: path => $.fs.exists(path),
       readFile: path => $.fs.read(path),
@@ -64,8 +67,10 @@ export const register: Register = (on, options) => {
       open: request => $.process.open(request),
       send: (token, text) => $.process.send({ token, text }),
       read: token => $.process.read({ token }),
+      close: token => $.process.close({ token }),
       after: (ms, fn) => $.clock.after(ms, fn),
       sessionId: () => $.session.id(),
+      cwd: () => $.session.cwd(),
       env: () => $.env.get('MCP_INTERCEPTORS_CONFIG'),
       exists: path => $.fs.exists(path),
       readFile: path => $.fs.read(path),
@@ -85,10 +90,14 @@ export const register: Register = (on, options) => {
     if (loaded === undefined) return next(e)
     const { config, servers } = loaded
 
-    // Claude Code names an MCP tool mcp__<server>__<tool>.
-    const split = e.tool.indexOf('__', 5)
     if (config.events !== undefined && !config.events.includes('tools/call')) return next(e)
-    if (config.onlyServers !== undefined && !config.onlyServers.includes(e.tool.slice(5, split))) return next(e)
+
+    // Claude Code names an MCP tool mcp__<server>__<tool>. A server's name may itself contain
+    // "__", so a server listed in claudeCode.servers is matched as a prefix, the longest first.
+    const listed = config.onlyServers?.filter(server => e.tool.startsWith(`mcp__${server}__`)).sort((a, b) => b.length - a.length)[0]
+    if (config.onlyServers !== undefined && listed === undefined) return next(e)
+    const split = listed === undefined ? e.tool.indexOf('__', 5) : 5 + listed.length
+    const name = split < 0 ? e.tool.slice(5) : e.tool.slice(split + 2)
 
     const reserved: Record<string, unknown> = {}
     const args: Record<string, unknown> = {}
@@ -97,15 +106,29 @@ export const register: Register = (on, options) => {
     // Request phase, on the tools/call params as the server would receive them.
     let sent: Outcome
     try {
-      sent = await runPhase(host, servers, config.policy, 'tools/call', 'request', { name: e.tool.slice(split + 2), arguments: args })
+      sent = await runPhase(host, servers, config.policy, 'tools/call', 'request', { name, arguments: args })
     } catch (err) {
       return { deny: `The interceptors could not be run, so the call was refused.\n${why(err)}` }
     }
     report(sent)
     if (sent.blocked !== undefined) return { deny: `Blocked by an interceptor before it reached the server.\n${sent.blocked}` }
 
-    const rewritten = (sent.payload as { arguments?: Record<string, unknown> }).arguments ?? args
-    const ran = await next(sent.modified ? ({ ...reserved, ...rewritten } as typeof e) : e)
+    let forwarded = e
+    if (sent.modified) {
+      // The call that is sent must be the one the validators saw. What a hook cannot express
+      // (another tool, an argument named like the hook's own fields) is refused, not dropped.
+      const cannot = (what: string) => ({ deny: `An interceptor rewrote the call in a way Claude Code cannot send, so it was refused.\n${what}` })
+      const payload = sent.payload
+      if (!isRecord(payload)) return cannot('The rewritten payload is not a tools/call request.')
+      if (payload.name !== name) return cannot(`The tool name was changed from ${name} to ${String(payload.name)}.`)
+      // Absent arguments mean none: never fall back to the ones a mutator removed.
+      const rewritten = payload.arguments ?? {}
+      if (!isRecord(rewritten)) return cannot('The rewritten arguments are not an object.')
+      const clash = Object.keys(rewritten).filter(key => RESERVED.includes(key))
+      if (clash.length > 0) return cannot(`These argument names are reserved by Claude Code: ${clash.join(', ')}.`)
+      forwarded = { ...rewritten, ...reserved } as typeof e
+    }
+    const ran = await next(forwarded)
     if (ran.deny !== undefined) return ran
 
     // Response phase, on the result as an MCP CallToolResult. Core hands a hook the content blocks.
@@ -121,9 +144,14 @@ export const register: Register = (on, options) => {
     // A tool's own error is passed on as it came: a hook cannot hand back a rewritten error.
     if (!back.modified || ran.isError) return ran
 
-    const mutated = (back.payload as CallToolResult).content
+    const mutated = back.payload
+    if (!isRecord(mutated) || !Array.isArray(mutated.content) || !mutated.content.every(isRecord)) {
+      return { deny: 'An interceptor rewrote this result into something that is not a tool result, so it was withheld.' }
+    }
+    if (mutated.isError === true) return { deny: 'An interceptor marked this result as an error, so it was withheld.' }
+    const blocks = mutated.content as Content[]
     return {
-      result: Array.isArray(ran.result) ? mutated : mutated.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n'),
+      result: Array.isArray(ran.result) ? blocks : blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n'),
       context: ran.context,
     }
   }).catch(() => ({ deny: 'The interceptor check failed, so the call was refused (fail-closed).' }))

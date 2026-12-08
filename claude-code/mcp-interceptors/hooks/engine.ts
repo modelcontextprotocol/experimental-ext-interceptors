@@ -1,7 +1,7 @@
 // The SEP-2624 execution model for a client-side invoker: discover across the interceptor
 // servers, resolve the invoker policy, and run one (event, phase).
 import type { Descriptor, Host, InterceptorServer } from './client'
-import type { Policy } from './config'
+import { isRecord, type Policy } from './config'
 
 export type Phase = 'request' | 'response'
 
@@ -12,17 +12,6 @@ export type Outcome = {
   payload: unknown
   /** One line for the log: the event, the phase and what each interceptor did. */
   line: string
-}
-
-type Severity = 'info' | 'warn' | 'error'
-
-type InterceptorResult = {
-  type?: Descriptor['type']
-  valid?: boolean
-  severity?: Severity
-  messages?: { path?: string; message: string; severity?: Severity }[]
-  modified?: boolean
-  payload?: unknown
 }
 
 type Bound = {
@@ -40,26 +29,48 @@ type Bound = {
 function bind(descriptor: Descriptor, server: InterceptorServer, policy: Policy, phase: Phase): Bound {
   const override = policy.interceptors?.[descriptor.name] ?? {}
   const hint = override.priorityHint ?? descriptor.priorityHint
+  const priority = typeof hint === 'number' ? hint : isRecord(hint) ? hint[phase] : undefined
   return {
     name: descriptor.name,
     type: descriptor.type,
     server,
-    mode: override.mode ?? descriptor.mode ?? 'active',
-    failOpen: override.failOpen ?? descriptor.failOpen ?? false,
+    // A declared value comes from the server: only the exact value counts, so that a stray
+    // string cannot turn a guard to audit mode or fail-open.
+    mode: override.mode ?? (descriptor.mode === 'audit' ? 'audit' : 'active'),
+    failOpen: override.failOpen ?? descriptor.failOpen === true,
     timeoutMs: override.timeoutMs ?? policy.defaultTimeoutMs ?? 5_000,
-    priority: hint === undefined ? 0 : typeof hint === 'number' ? hint : (hint[phase] ?? 0),
+    priority: typeof priority === 'number' ? priority : 0,
     config: override.config,
   }
 }
 
-/** Fail-secure, as the C# SDK's ValidationVerdict: the top-level severity, else the worst message, else block. */
-function blocks(result: InterceptorResult): boolean {
-  if (result.valid !== false) return false
-  if (result.severity !== undefined) return result.severity === 'error'
-  if (result.messages === undefined || result.messages.length === 0) return true
-  return result.messages.some(m => (m.severity ?? 'error') === 'error')
+/**
+ * Reads a validation result. A reply that is not one (empty, another result type, a `valid`
+ * that is not a boolean) throws: it is a failed interceptor, not a pass.
+ * Returns why the operation is blocked, or undefined when it may go on.
+ */
+function verdict(result: unknown): string | undefined {
+  if (!isRecord(result) || result.type !== 'validation') throw new Error(`answered ${kindOf(result)} instead of a validation result`)
+  if (typeof result.valid !== 'boolean') throw new Error('answered a validation result without a boolean "valid"')
+  if (result.valid) return undefined
+  const messages = Array.isArray(result.messages) ? result.messages.filter(isRecord) : []
+  // Fail-secure, as the C# SDK's ValidationVerdict: the top-level severity decides, else the
+  // worst message, else block. Only "info" and "warn" are known not to block.
+  const lenient = (severity: unknown) => severity === 'info' || severity === 'warn'
+  const blocks = result.severity !== undefined ? !lenient(result.severity) : messages.length === 0 || messages.some(m => !lenient(m.severity))
+  if (!blocks) return undefined
+  return messages.map(m => m.message).filter(m => typeof m === 'string').join('; ') || 'rejected'
 }
 
+/** Reads a mutation result; throws on a reply that cannot be used as one. */
+function mutation(result: unknown): { modified: boolean; payload: unknown } {
+  if (!isRecord(result) || result.type !== 'mutation') throw new Error(`answered ${kindOf(result)} instead of a mutation result`)
+  if (typeof result.modified !== 'boolean') throw new Error('answered a mutation result without a boolean "modified"')
+  if (result.modified && (result.payload === undefined || result.payload === null)) throw new Error('reported modified: true without a payload')
+  return { modified: result.modified, payload: result.payload }
+}
+
+const kindOf = (result: unknown) => (isRecord(result) && typeof result.type === 'string' ? `a ${result.type} result` : 'no usable result')
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err))
 const byPriority = (a: Bound, b: Bound) => a.priority - b.priority || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
 
@@ -95,7 +106,7 @@ export async function runPhase(
 
   const context = { timestamp: new Date().toISOString(), sessionId: await host.sessionId() }
   const call = (b: Bound, current: unknown) =>
-    b.server.invoke(host, { name: b.name, event, phase, payload: current, config: b.config, timeoutMs: b.timeoutMs, context }, b.timeoutMs) as Promise<InterceptorResult>
+    b.server.invoke(host, { name: b.name, event, phase, payload: current, config: b.config, timeoutMs: b.timeoutMs, context }, b.timeoutMs)
 
   let current = payload
   let modified = false
@@ -103,8 +114,7 @@ export async function runPhase(
   const mutate = async (): Promise<string | undefined> => {
     for (const m of chosen.filter(b => b.type === 'mutation').sort(byPriority)) {
       try {
-        const result = await call(m, current)
-        if (result.type !== undefined && result.type !== 'mutation') throw new Error(`answered a ${result.type} result`)
+        const result = mutation(await call(m, current))
         if (!result.modified) {
           notes.push(`${m.name}=ok`)
         } else if (m.mode === 'audit') {
@@ -128,14 +138,14 @@ export async function runPhase(
   const validate = async (): Promise<string | undefined> => {
     const verdicts = await Promise.all(chosen.filter(b => b.type === 'validation').map(async v => {
       try {
-        const result = await call(v, current)
-        if (!blocks(result)) {
+        const why = verdict(await call(v, current))
+        if (why === undefined) {
           notes.push(`${v.name}=ok`)
         } else if (v.mode === 'audit') {
           notes.push(`${v.name}=would-block`)
         } else {
           notes.push(`${v.name}=BLOCKED`)
-          return `${v.name}: ${result.messages?.map(m => m.message).join('; ') || 'rejected'}`
+          return `${v.name}: ${why}`
         }
       } catch (err) {
         if (v.mode !== 'audit' && !v.failOpen) {

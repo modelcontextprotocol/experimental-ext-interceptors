@@ -104,8 +104,9 @@ keys, so a proxy config such as its `demo.json` loads as it is.
 }
 ```
 
-A relative `command` path and `cwd` resolve against the config file's folder, and each stdio server
-starts in that folder unless it names a `cwd`.
+A `command` that names a directory (`./bin/guard`, `bin/guard`) and `cwd` resolve against the config
+file's folder; a bare `command` is looked up on `PATH`. Each stdio server starts in the config file's
+folder unless it names a `cwd`. A value of the wrong type, such as `"failOpen": "false"`, is refused.
 
 Differences from the proxy's format: `${VAR}` expansion and `hooks` overrides are not supported, and
 a config that uses them is refused rather than run differently from what it says. The aggregate
@@ -120,6 +121,11 @@ client-side invoker.
 - **Fail-closed.** If the configuration cannot be loaded, an interceptor server cannot be reached,
   or a required interceptor is missing, the call is refused with the reason. `failOpen` and audit
   mode apply per interceptor as the SEP describes.
+- **Unusable replies are failures.** A reply that is not a result of the interceptor's own type, or
+  that lacks a boolean `valid` or `modified`, counts as a failed interceptor, so `failOpen` decides.
+- **The call sent is the call validated.** Arguments a mutator removed stay removed. A rewrite that
+  Claude Code cannot send (another tool name, an argument named like one of the hook's own fields)
+  refuses the call.
 - **Order relative to Claude Code's own checks.** The request phase runs before Claude Code's
   permission check, so that check sees the arguments a mutator produced.
 - **Discovery** is cached per interceptor server for one minute, as in the C# SDK.
@@ -144,7 +150,8 @@ Limits that follow from sitting in the client rather than on the wire:
 
 - The mod sees Claude Code's view of a call, not the JSON-RPC message. The tool name is taken from
   Claude Code's `mcp__<server>__<tool>` name, which normalizes some characters, and request `_meta`
-  is neither visible nor settable.
+  is neither visible nor settable. A server whose name contains `__` is split at the first one unless
+  it is listed in `claudeCode.servers`.
 - A response payload carries the result's `content` blocks and `isError`. `structuredContent` has
   not been observed (the demo tools return none).
 - A mutator can rewrite the arguments of a call, not redirect it to another tool.

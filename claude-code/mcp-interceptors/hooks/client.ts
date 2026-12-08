@@ -14,8 +14,10 @@ export type Host = {
   open: (request: { argv: string[]; cwd?: string; env?: Record<string, string> }) => Promise<{ token: Child }>
   send: (token: Child, text: string) => Promise<void>
   read: (token: Child) => Promise<ChildPiece>
+  close: (token: Child) => Promise<void>
   after: (ms: number, fn: () => void) => { cancel(): void }
   sessionId: () => Promise<string>
+  cwd: () => Promise<string>
   env: () => Promise<string | undefined>
   exists: (path: string) => Promise<boolean>
   readFile: (path: string) => Promise<string>
@@ -39,6 +41,7 @@ type JsonRpcMessage = { id?: number; method?: string; result?: unknown; error?: 
 const PROTOCOL_VERSION = '2025-11-25'
 const DISCOVERY_TTL_MS = 60_000
 const CONNECT_TIMEOUT_MS = 30_000
+const MAX_DISCOVERY_PAGES = 100
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
@@ -50,7 +53,8 @@ interface Transport {
   notify(host: Host, method: string): Promise<void>
   /** Stops waiting for a response that timed out. */
   cancel(id: number): void
-  reset(): void
+  /** Drops the connection, so the next request opens a new one. */
+  reset(host: Host): void
 }
 
 class HttpTransport implements Transport {
@@ -144,7 +148,9 @@ class StdioTransport implements Transport {
     this.abandoned.add(id)
   }
 
-  reset(): void {
+  reset(host: Host): void {
+    // Usually the old child has exited; close it in case it is only unresponsive.
+    this.child?.then(token => host.close(token)).catch(() => {})
     this.child = undefined
     this.exited = undefined
     this.buffer = ''
@@ -152,9 +158,7 @@ class StdioTransport implements Transport {
     this.inbox.clear()
   }
 
-  /** The child, started on first use and started again after it has exited. */
   private start(host: Host): Promise<Child> {
-    if (this.exited !== undefined) this.reset()
     this.child ??= host
       .open({ argv: [this.spec.command, ...(this.spec.args ?? [])], cwd: this.spec.cwd, env: this.spec.env })
       .then(opened => opened.token)
@@ -213,6 +217,8 @@ export class InterceptorServer {
   private ready: Promise<void> | undefined
   private listing: { at: number; items: Promise<Descriptor[]> } | undefined
   private nextId = 1
+  /** Counts reconnects, so requests that failed on the same connection share one. */
+  private connection = 0
 
   constructor(readonly name: string, spec: ServerSpec) {
     this.transport = 'url' in spec ? new HttpTransport(spec) : new StdioTransport(spec)
@@ -221,8 +227,7 @@ export class InterceptorServer {
   list(host: Host): Promise<Descriptor[]> {
     const now = Date.now()
     if (this.listing === undefined || now - this.listing.at > DISCOVERY_TTL_MS) {
-      const items = this.request(host, 'interceptors/list', {}, CONNECT_TIMEOUT_MS)
-        .then(result => (result as { interceptors: Descriptor[] }).interceptors)
+      const items = this.listAll(host)
       this.listing = { at: now, items }
       items.catch(() => { this.listing = undefined })
     }
@@ -233,17 +238,45 @@ export class InterceptorServer {
     return this.request(host, 'interceptor/invoke', params, timeoutMs)
   }
 
+  /** Every page of interceptors/list: an interceptor on a later page must not be skipped. */
+  private async listAll(host: Host): Promise<Descriptor[]> {
+    const all: Descriptor[] = []
+    let cursor: string | undefined
+    for (let page = 0; page < MAX_DISCOVERY_PAGES; page++) {
+      const result = (await this.request(host, 'interceptors/list', cursor === undefined ? {} : { cursor }, CONNECT_TIMEOUT_MS)) as
+        | { interceptors?: unknown; nextCursor?: unknown }
+        | undefined
+      if (!Array.isArray(result?.interceptors)) throw new Error(`interceptors/list: ${this.name} answered no list of interceptors`)
+      all.push(...(result.interceptors as Descriptor[]))
+      if (typeof result.nextCursor !== 'string' || result.nextCursor === '') return all
+      cursor = result.nextCursor
+    }
+    throw new Error(`interceptors/list: ${this.name} answered more than ${MAX_DISCOVERY_PAGES} pages`)
+  }
+
   private async request(host: Host, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    let connection = this.connection
+    const attempt = async () => {
+      // Send on the connection that is current once the handshake is done.
+      do {
+        connection = this.connection
+        await this.connect(host)
+      } while (connection !== this.connection)
+      return this.send(host, method, params, timeoutMs)
+    }
     try {
-      await this.connect(host)
-      return await this.send(host, method, params, timeoutMs)
+      return await attempt()
     } catch (err) {
       if (!(err instanceof Disconnected)) throw err
-      this.transport.reset()
-      this.ready = undefined
-      this.listing = undefined
-      await this.connect(host)
-      return this.send(host, method, params, timeoutMs)
+      // Parallel requests see the same dead connection. The first one replaces it; the others
+      // retry on the replacement rather than replacing it again.
+      if (connection === this.connection) {
+        this.connection++
+        this.transport.reset(host)
+        this.ready = undefined
+        this.listing = undefined
+      }
+      return attempt()
     }
   }
 
@@ -254,24 +287,30 @@ export class InterceptorServer {
         capabilities: {},
         clientInfo: { name: 'claude-code-mcp-interceptors', version: '0.1.0' },
       }, CONNECT_TIMEOUT_MS)
-      await this.transport.notify(host, 'notifications/initialized')
+      await this.within(host, CONNECT_TIMEOUT_MS, 'notifications/initialized', this.transport.notify(host, 'notifications/initialized'))
     })()
     this.ready.catch(() => { this.ready = undefined })
     return this.ready
   }
 
-  private send(host: Host, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  private async send(host: Host, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     const id = this.nextId++
-    return new Promise((resolve, reject) => {
-      const timer = host.after(timeoutMs, () => {
-        this.transport.cancel(id)
-        reject(new Error(`${method}: no answer from ${this.name} within ${timeoutMs} ms`))
+    const message = await this.within(host, timeoutMs, method, this.transport.request(host, id, method, params), () => this.transport.cancel(id))
+    if (message.error !== undefined) throw new Error(`${method}: ${message.error.message} (${message.error.code})`)
+    return message.result
+  }
+
+  /** `work`, or a rejection once `ms` have passed: a server that stalls must not hold a call open. */
+  private within<T>(host: Host, ms: number, what: string, work: Promise<T>, onTimeout?: () => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = host.after(ms, () => {
+        onTimeout?.()
+        reject(new Error(`${what}: no answer from ${this.name} within ${ms} ms`))
       })
-      this.transport.request(host, id, method, params).then(
-        message => {
+      work.then(
+        value => {
           timer.cancel()
-          if (message.error === undefined) resolve(message.result)
-          else reject(new Error(`${method}: ${message.error.message} (${message.error.code})`))
+          resolve(value)
         },
         err => {
           timer.cancel()
