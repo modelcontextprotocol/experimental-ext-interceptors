@@ -57,7 +57,7 @@ export function parseConfig(text: string, path: string): Config {
   // unless it names a cwd.
   const folder = resolvePath(path, '..')
 
-  const servers: Record<string, ServerSpec> = {}
+  const servers: Record<string, ServerSpec> = Object.create(null)
   for (const [name, spec] of Object.entries(raw.interceptorServers)) {
     const at = `interceptorServers.${name}`
     if (!isRecord(spec)) throw new Error(`${at} must be an object`)
