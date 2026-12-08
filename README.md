@@ -18,6 +18,12 @@ This repository provides a multi-language reference implementation of the propos
 | Python | `python/sdk/` | `mcp-ext-interceptors` | Planned |
 | TypeScript | `typescript/sdk/` | `@ext-modelcontextprotocol/interceptors` | Planned |
 
+### Client integrations
+
+| Client | Directory | Status |
+|--------|-----------|--------|
+| Claude Code | `claude-code/mcp-interceptors/` | Prototype: a mod that runs interceptors around MCP tool calls |
+
 
 ## CI/CD
 

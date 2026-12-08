@@ -1,0 +1,32 @@
+{
+  // The "Security Guard" interceptor server from the C# WhyInterceptorsDemo, started over stdio.
+  // Build it first: dotnet build (from csharp/sdk).
+  // A "command" that names a directory and "cwd" resolve against this file's folder, and each
+  // server starts in that folder, so the relative paths in "args" do too.
+  "interceptorServers": {
+    "security-guard": {
+      "command": "dotnet",
+      "args": [
+        "../../../csharp/sdk/samples/WhyInterceptorsDemo/bin/Debug/net9.0/WhyInterceptorsDemo.dll",
+        "--guard-server",
+        "--audit-log", "guard-audit.jsonl"
+      ]
+    }
+  },
+
+  // Only calls to these Claude Code MCP servers are intercepted. Remove to intercept all of them.
+  "claudeCode": { "servers": ["acme-workspace"] },
+
+  "policy": {
+    // Fail closed if the guard is missing rather than run without it.
+    "include": ["exfiltration-guard", "pii-redactor", "audit-trail"],
+    "defaultTimeoutMs": 5000,
+    "interceptors": {
+      "exfiltration-guard": {
+        // Try "audit" to see what it would block without blocking anything.
+        "mode": "active",
+        "config": { "allowedDomains": ["acme.example", "contoso.example"] }
+      }
+    }
+  }
+}
