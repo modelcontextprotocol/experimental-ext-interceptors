@@ -109,7 +109,8 @@ file's folder; a bare `command` is looked up on `PATH`. Each stdio server starts
 folder unless it names a `cwd`. A value of the wrong type, such as `"failOpen": "false"`, is refused.
 
 Differences from the proxy's format: `${VAR}` expansion and `hooks` overrides are not supported, and
-a config that uses them is refused rather than run differently from what it says. The aggregate
+a config that uses them anywhere the mod reads is refused rather than run differently from what it
+says. As in the proxy, an absent or empty `events` list means every event. The aggregate
 `timeoutMs`, `invokerRole`, `toolCallRejection` and `auditLog` are ignored; the mod is always a
 client-side invoker.
 
@@ -121,8 +122,10 @@ client-side invoker.
 - **Fail-closed.** If the configuration cannot be loaded, an interceptor server cannot be reached,
   or a required interceptor is missing, the call is refused with the reason. `failOpen` and audit
   mode apply per interceptor as the SEP describes.
-- **Unusable replies are failures.** A reply that is not a result of the interceptor's own type, or
-  that lacks a boolean `valid` or `modified`, counts as a failed interceptor, so `failOpen` decides.
+- **Unusable listings and replies are failures.** An interceptor listed with a type the mod cannot
+  run fails discovery, which refuses the call. A reply that is not a result of the interceptor's own
+  type, or that lacks a boolean `valid` or `modified`, counts as a failed interceptor, so `failOpen`
+  decides.
 - **The call sent is the call validated.** Arguments a mutator removed stay removed. A rewrite that
   Claude Code cannot send (another tool name, an argument named like one of the hook's own fields)
   refuses the call.
@@ -155,8 +158,8 @@ Limits that follow from sitting in the client rather than on the wire:
 - A response payload carries the result's `content` blocks and `isError`. `structuredContent` has
   not been observed (the demo tools return none).
 - A mutator can rewrite the arguments of a call, not redirect it to another tool.
-- A tool's own error result goes through validators and sinks, but a rewritten error cannot be
-  handed back, so mutations are not applied to it.
+- A hook cannot hand back an error result of its own. When a mutator rewrites a tool's error
+  result, the model receives the rewritten text as a refusal from the mod instead of the original.
 - The mod has no generic way to send an MCP request through Claude Code's own server connections,
   so it carries a small MCP client of its own for `initialize`, `interceptors/list` and
   `interceptor/invoke`. It does not handle OAuth; give an HTTP interceptor server static headers.

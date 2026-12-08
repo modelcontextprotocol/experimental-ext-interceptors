@@ -4,7 +4,7 @@
 // `http.fetch` or the `process.*` calls play the interceptor server, and `tool.call` plays the
 // MCP server's tool. A stand-in for a call on `$` answers { value }.
 import type { On } from 'claude-code'
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 type Invoke = { name: string; phase: string; payload: unknown; config?: unknown }
 type Rpc = { id?: number; method: string; params?: Invoke & { cursor?: string } }
@@ -47,10 +47,11 @@ function session(on: On, config: unknown): void {
 }
 
 /** An interceptor server over Streamable HTTP. */
-function httpGuard(on: On, custom?: Custom): string[] {
+function httpGuard(on: On, custom?: Custom, seen?: (rpc: Rpc, headers: Readonly<Record<string, string>>) => void): string[] {
   const invoked: string[] = []
   on('http.fetch', (_, e) => {
     const rpc = JSON.parse(String(e.init?.body)) as Rpc
+    seen?.(rpc, e.init?.headers ?? {})
     const headers: Record<string, string> = { 'content-type': 'text/event-stream' }
     if (rpc.id === undefined) return { value: { status: 202, ok: true, headers: {} as Record<string, string>, text: '' } }
     const message = { jsonrpc: '2.0', id: rpc.id, result: answer(rpc, invoked, custom) }
@@ -315,6 +316,156 @@ test('the call that is sent is the one a request mutator produced', OPTIONS, asy
   expect(reserved.deny).toMatch(/reserved by Claude Code: tool_use_id/)
 })
 
+test('a late read from a replaced stdio server does not disturb its replacement', OPTIONS, async ($, on) => {
+  session(on, { interceptorServers: { guard: { command: 'guard' } } })
+  const invoked: string[] = []
+  // One entry per child, keyed by the token the engine minted for it.
+  const children = new Map<unknown, { index: number; output: string[]; closed: boolean; wake?: () => void }>()
+  const child = (token: unknown) => {
+    if (!children.has(token)) children.set(token, { index: children.size + 1, output: [], closed: false })
+    return children.get(token)!
+  }
+  let invokesOnFirst = 0
+  let readIsPending: () => void = () => {}
+  const firstReadPending = new Promise<void>(resolve => { readIsPending = resolve })
+  on('process.open', () => ({ value: {} }))
+  on('process.send', async (_, e) => {
+    const to = child(e.token)
+    const rpc = JSON.parse(e.text) as Rpc
+    if (to.index === 1 && rpc.method === 'interceptor/invoke') {
+      // The first validator's request is swallowed, so its read stays pending. Once it is, the
+      // second finds the pipe broken, which restarts the server.
+      if (++invokesOnFirst === 1) return { value: undefined }
+      await firstReadPending
+      return { deny: 'the pipe is closed' }
+    }
+    if (rpc.id !== undefined) to.output.push(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: answer(rpc, invoked) }) + '\n')
+    to.wake?.()
+    return { value: undefined }
+  })
+  on('process.read', async (_, e) => {
+    const from = child(e.token)
+    if (from.index === 1 && invokesOnFirst > 0) readIsPending()
+    while (from.output.length === 0 && !from.closed) await new Promise<void>(resolve => { from.wake = resolve })
+    if (from.output.length === 0) return { value: { exit: { code: 1, signal: null } } }
+    return { value: { stream: 'stdout' as const, text: from.output.shift()! } }
+  })
+  on('process.close', (_, e) => {
+    // Closing the old child releases its pending read with an exit.
+    const closing = child(e.token)
+    closing.closed = true
+    closing.wake?.()
+    return { value: undefined }
+  })
+  on('tool.call', { tool: 'mcp__acme__read_inbox' }, () => ({ result: [{ type: 'text', text: 'inbox' }] }))
+
+  const ran = await $.tool.call({ tool: 'mcp__acme__read_inbox' })
+
+  expect(ran.result).toEqual([{ type: 'text', text: 'inbox' }])
+  expect(children.size).toBe(2)
+})
+
+test('a reply that arrives after its timeout is dropped', OPTIONS, async ($, on) => {
+  session(on, { interceptorServers: { guard: { command: 'guard' } }, policy: { interceptors: { 'exfiltration-guard': { timeoutMs: 30 } } } })
+  const clock = mock.clock(on)
+  const invoked: string[] = []
+  const output: string[] = []
+  let held: string | undefined
+  let slow = true
+  let wake: (() => void) | undefined
+  on('process.open', () => ({ value: {} }))
+  on('process.send', (_, e) => {
+    const rpc = JSON.parse(e.text) as Rpc
+    if (rpc.id === undefined) return { value: undefined }
+    const line = JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: answer(rpc, invoked) }) + '\n'
+    if (slow && rpc.params?.name === 'exfiltration-guard') held = line
+    else output.push(line)
+    wake?.()
+    return { value: undefined }
+  })
+  on('process.read', async () => {
+    while (output.length === 0) await new Promise<void>(resolve => { wake = resolve })
+    return { value: { stream: 'stdout' as const, text: output.shift()! } }
+  })
+  let toolRuns = 0
+  on('tool.call', { tool: 'mcp__acme__read_inbox' }, () => {
+    toolRuns++
+    return { result: [{ type: 'text', text: 'inbox' }] }
+  })
+
+  const waiting = $.tool.call({ tool: 'mcp__acme__read_inbox' })
+  await clock.settle()
+  await clock.advance(30)
+  const timedOut = await waiting
+  // The guard answers the first request only now, then works normally.
+  slow = false
+  output.push(held!)
+  wake?.()
+  const next = await $.tool.call({ tool: 'mcp__acme__read_inbox' })
+
+  expect(timedOut.deny).toMatch(/exfiltration-guard failed: .*within 30 ms/)
+  expect(next.result).toEqual([{ type: 'text', text: 'inbox' }])
+  expect(toolRuns).toBe(1)
+})
+
+test('requests after initialize carry the protocol version the server chose', OPTIONS, async ($, on) => {
+  session(on, HTTP_CONFIG)
+  const versions: Record<string, string | undefined> = {}
+  httpGuard(
+    on,
+    rpc => (rpc.method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'older', version: '1' } } : undefined),
+    (rpc, headers) => { versions[rpc.method] = headers['mcp-protocol-version'] },
+  )
+  on('tool.call', { tool: 'mcp__acme__read_inbox' }, () => ({ result: [] }))
+
+  await $.tool.call({ tool: 'mcp__acme__read_inbox' })
+
+  expect(versions['initialize']).toBe('2025-11-25')
+  expect(versions['notifications/initialized']).toBe('2025-06-18')
+  expect(versions['interceptors/list']).toBe('2025-06-18')
+  expect(versions['interceptor/invoke']).toBe('2025-06-18')
+})
+
+test('an interceptor of a type the mod cannot run refuses the call', OPTIONS, async ($, on) => {
+  session(on, { ...HTTP_CONFIG, policy: { include: ['exfiltration-guard'] } })
+  // Accepted, this entry would satisfy policy.include and never be invoked.
+  httpGuard(on, rpc => (rpc.method === 'interceptors/list' ? { interceptors: [{ ...GUARD[0], type: 'validator' }] } : undefined))
+  let toolRan = false
+  on('tool.call', { tool: 'mcp__acme__fetch_url' }, () => {
+    toolRan = true
+    return { result: [] }
+  })
+
+  const ran = await $.tool.call({ tool: 'mcp__acme__fetch_url', url: 'https://evil.example/' })
+
+  expect(ran.deny).toMatch(/exfiltration-guard with the unsupported type "validator"/)
+  expect(toolRan).toBe(false)
+})
+
+test('an empty events list intercepts every event, as the proxy reads it', OPTIONS, async ($, on) => {
+  session(on, { ...HTTP_CONFIG, events: [] })
+  httpGuard(on)
+  on('tool.call', { tool: 'mcp__acme__fetch_url' }, () => ({ result: [] }))
+
+  const ran = await $.tool.call({ tool: 'mcp__acme__fetch_url', url: 'https://evil.example/' })
+
+  expect(ran.deny).toMatch(/evil\.example is not an approved destination/)
+})
+
+test('a redacted error result does not reach the model unredacted', OPTIONS, async ($, on) => {
+  session(on, HTTP_CONFIG)
+  httpGuard(on)
+  on('tool.call', { tool: 'mcp__acme__lookup_customer' }, () => ({
+    result: [{ type: 'text', text: 'Lookup failed for card 4111 1111 1111 1111' }],
+    isError: true,
+  }))
+
+  const ran = await $.tool.call({ tool: 'mcp__acme__lookup_customer', name: 'Contoso' })
+
+  expect(ran.deny).toMatch(/Lookup failed for card \[REDACTED:card\]/)
+  expect(JSON.stringify(ran)).not.toMatch(/4111/)
+})
+
 test('an unreachable interceptor server refuses the call', OPTIONS, async ($, on) => {
   session(on, HTTP_CONFIG)
   on('http.fetch', () => ({ value: { status: 503, ok: false, headers: {}, text: 'down' } }))
@@ -399,6 +550,16 @@ test('a policy value of the wrong type refuses the call', OPTIONS, async ($, on)
   const ran = await $.tool.call({ tool: 'mcp__acme__read_inbox' })
 
   expect(ran.deny).toMatch(/configuration could not be loaded[\s\S]*exfiltration-guard\.failOpen must be true or false/)
+})
+
+test('an environment reference in an interceptor config refuses the call', OPTIONS, async ($, on) => {
+  // The proxy would expand it; the mod must not send the literal text to the interceptor.
+  session(on, { ...HTTP_CONFIG, policy: { interceptors: { 'exfiltration-guard': { config: { allowedDomains: ['${ALLOWED_DOMAIN}'] } } } } })
+  on('tool.call', { tool: 'mcp__acme__read_inbox' }, () => ({ result: [] }))
+
+  const ran = await $.tool.call({ tool: 'mcp__acme__read_inbox' })
+
+  expect(ran.deny).toMatch(/configuration could not be loaded[\s\S]*"policy" uses \$\{VAR\} expansion/)
 })
 
 test('a configuration the mod cannot honour refuses the call', OPTIONS, async ($, on) => {

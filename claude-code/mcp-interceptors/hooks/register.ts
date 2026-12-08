@@ -90,7 +90,8 @@ export const register: Register = (on, options) => {
     if (loaded === undefined) return next(e)
     const { config, servers } = loaded
 
-    if (config.events !== undefined && !config.events.includes('tools/call')) return next(e)
+    // An absent or empty filter means every event, as InterceptorProxy reads it.
+    if (config.events !== undefined && config.events.length > 0 && !config.events.includes('tools/call')) return next(e)
 
     // Claude Code names an MCP tool mcp__<server>__<tool>. A server's name may itself contain
     // "__", so a server listed in claudeCode.servers is matched as a prefix, the longest first.
@@ -141,18 +142,18 @@ export const register: Register = (on, options) => {
     }
     report(back)
     if (back.blocked !== undefined) return { deny: `An interceptor withheld this result.\n${back.blocked}` }
-    // A tool's own error is passed on as it came: a hook cannot hand back a rewritten error.
-    if (!back.modified || ran.isError) return ran
+    if (!back.modified) return ran
 
     const mutated = back.payload
     if (!isRecord(mutated) || !Array.isArray(mutated.content) || !mutated.content.every(isRecord)) {
       return { deny: 'An interceptor rewrote this result into something that is not a tool result, so it was withheld.' }
     }
-    if (mutated.isError === true) return { deny: 'An interceptor marked this result as an error, so it was withheld.' }
     const blocks = mutated.content as Content[]
-    return {
-      result: Array.isArray(ran.result) ? blocks : blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n'),
-      context: ran.context,
-    }
+    const text = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n')
+    // A hook cannot hand back an error result of its own. The original must not reach the
+    // model once a mutator has rewritten it, so the rewritten text goes back as the refusal.
+    if (ran.isError) return { deny: `The tool returned an error, which an interceptor rewrote:\n${text}` }
+    if (mutated.isError === true) return { deny: 'An interceptor marked this result as an error, so it was withheld.' }
+    return { result: Array.isArray(ran.result) ? blocks : text, context: ran.context }
   }).catch(() => ({ deny: 'The interceptor check failed, so the call was refused (fail-closed).' }))
 }

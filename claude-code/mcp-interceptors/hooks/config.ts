@@ -23,7 +23,7 @@ export type Policy = {
 
 export type Config = {
   servers: Record<string, ServerSpec>
-  /** The events to intercept; absent, every event the mod covers. */
+  /** The events to intercept; absent or empty, every event the mod covers (as the proxy reads it). */
   events?: string[]
   policy: Policy
   /** The Claude Code MCP servers whose calls are intercepted; absent, all of them. */
@@ -31,6 +31,8 @@ export type Config = {
 }
 
 const OVERRIDE_KEYS = ['mode', 'failOpen', 'timeoutMs', 'priorityHint', 'config']
+/** What the proxy expands from the environment in any string value. */
+const ENVIRONMENT_REFERENCE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/
 
 /**
  * Parses and checks the config. `path` is the file's absolute path. A value of the wrong type
@@ -42,6 +44,13 @@ export function parseConfig(text: string, path: string): Config {
   if (!isRecord(raw.interceptorServers) || Object.keys(raw.interceptorServers).length === 0) {
     throw new Error('"interceptorServers" must name at least one interceptor server')
   }
+  // The proxy expands ${VAR} in every string value and the mod cannot. Refuse a reference in
+  // any section the mod reads, so that no value is used, or sent to an interceptor, unexpanded.
+  for (const section of ['interceptorServers', 'events', 'policy', 'claudeCode']) {
+    if (raw[section] !== undefined && ENVIRONMENT_REFERENCE.test(JSON.stringify(raw[section]))) {
+      throw new Error(`"${section}" uses \${VAR} expansion, which the mod does not support`)
+    }
+  }
 
   // As the proxy does: a command that names a directory, and cwd, resolve against the config
   // file's folder; a bare command is looked up on PATH; each server starts in that folder
@@ -52,7 +61,6 @@ export function parseConfig(text: string, path: string): Config {
   for (const [name, spec] of Object.entries(raw.interceptorServers)) {
     const at = `interceptorServers.${name}`
     if (!isRecord(spec)) throw new Error(`${at} must be an object`)
-    if (JSON.stringify(spec).includes('${')) throw new Error(`${at}: \${VAR} expansion is not supported by the mod`)
     if (spec.url !== undefined) {
       servers[name] = { url: string(spec.url, `${at}.url`), headers: optional(spec.headers, `${at}.headers`, stringMap) }
     } else if (spec.command !== undefined) {

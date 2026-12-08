@@ -53,12 +53,15 @@ interface Transport {
   notify(host: Host, method: string): Promise<void>
   /** Stops waiting for a response that timed out. */
   cancel(id: number): void
+  /** The protocol version the server chose in its initialize result. */
+  negotiated(version: string): void
   /** Drops the connection, so the next request opens a new one. */
   reset(host: Host): void
 }
 
 class HttpTransport implements Transport {
   private sessionId: string | undefined
+  private version = PROTOCOL_VERSION
 
   constructor(private readonly spec: HttpSpec) {}
 
@@ -83,8 +86,13 @@ class HttpTransport implements Transport {
 
   cancel(): void {}
 
+  negotiated(version: string): void {
+    this.version = version
+  }
+
   reset(): void {
     this.sessionId = undefined
+    this.version = PROTOCOL_VERSION
   }
 
   private async post(host: Host, body: object) {
@@ -92,7 +100,7 @@ class HttpTransport implements Transport {
       ...this.spec.headers,
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
-      'mcp-protocol-version': PROTOCOL_VERSION,
+      'mcp-protocol-version': this.version,
     }
     if (this.sessionId !== undefined) headers['mcp-session-id'] = this.sessionId
     const response = await host.fetch(this.spec.url, { method: 'POST', headers, body: JSON.stringify(body) })
@@ -103,95 +111,119 @@ class HttpTransport implements Transport {
   }
 }
 
+/**
+ * One child process and everything read from it. A restart makes a new pipe, so a read that
+ * finishes late can only touch the child it belongs to.
+ */
+type Pipe = {
+  token: Promise<Child>
+  exited: string | undefined
+  buffer: string
+  stderr: string
+  reading: Promise<void> | undefined
+  readonly inbox: Map<number, JsonRpcMessage>
+  /** The requests awaiting a response, each with the call that ends its wait. */
+  readonly waiting: Map<number, () => void>
+}
+
 class StdioTransport implements Transport {
-  private child: Promise<Child> | undefined
-  private exited: string | undefined
-  private buffer = ''
-  private stderr = ''
-  private reading: Promise<void> | undefined
-  private readonly inbox = new Map<number, JsonRpcMessage>()
-  private readonly abandoned = new Set<number>()
+  private pipe: Pipe | undefined
 
   constructor(private readonly spec: StdioSpec) {}
 
   async request(host: Host, id: number, method: string, params: unknown): Promise<JsonRpcMessage> {
-    const started = this.start(host)
-    const token = await started
-    await this.write(host, token, { jsonrpc: '2.0', id, method, params })
-    // Responses arrive in any order, and several requests may be waiting. Whoever waits pulls
-    // the next piece of output; there is one read in flight at a time.
-    for (;;) {
-      const message = this.inbox.get(id)
-      if (message !== undefined) {
-        this.inbox.delete(id)
-        return message
+    const pipe = this.open(host)
+    const released = new Promise<void>(resolve => pipe.waiting.set(id, resolve))
+    try {
+      const token = await pipe.token
+      await this.write(host, pipe, token, { jsonrpc: '2.0', id, method, params })
+      // Responses arrive in any order, and several requests may be waiting. Whoever waits pulls
+      // the next piece of output; there is one read in flight at a time.
+      for (;;) {
+        const message = pipe.inbox.get(id)
+        if (message !== undefined) return message
+        if (!pipe.waiting.has(id)) throw new Error(`${method}: abandoned`)
+        if (this.pipe !== pipe) throw new Disconnected(`${this.spec.command} was restarted`)
+        if (pipe.exited !== undefined) throw new Disconnected(pipe.exited)
+        const isMine = pipe.reading === undefined
+        pipe.reading ??= this.pull(host, pipe, token).finally(() => { pipe.reading = undefined })
+        try {
+          await Promise.race([pipe.reading, released])
+        } catch (err) {
+          // A read another hook started may be cut short with that hook; only our own failing is final.
+          if (isMine) pipe.exited = `reading from ${this.spec.command} failed: ${reason(err)}`
+        }
       }
-      if (this.abandoned.has(id)) throw new Error(`${method}: abandoned`)
-      if (this.child !== started) throw new Disconnected(`${this.spec.command} was restarted`)
-      if (this.exited !== undefined) throw new Disconnected(this.exited)
-      const isMine = this.reading === undefined
-      this.reading ??= this.pull(host, token).finally(() => { this.reading = undefined })
-      try {
-        await this.reading
-      } catch (err) {
-        // A read another hook started may be cut short with that hook; only our own failing is final.
-        if (isMine && this.child === started) this.exited = `reading from ${this.spec.command} failed: ${reason(err)}`
-      }
+    } finally {
+      pipe.waiting.delete(id)
+      pipe.inbox.delete(id)
     }
   }
 
   async notify(host: Host, method: string): Promise<void> {
-    await this.write(host, await this.start(host), { jsonrpc: '2.0', method })
+    const pipe = this.open(host)
+    await this.write(host, pipe, await pipe.token, { jsonrpc: '2.0', method })
   }
 
   cancel(id: number): void {
-    this.abandoned.add(id)
+    const release = this.pipe?.waiting.get(id)
+    this.pipe?.waiting.delete(id)
+    release?.()
   }
+
+  negotiated(): void {}
 
   reset(host: Host): void {
+    const old = this.pipe
+    this.pipe = undefined
+    if (old === undefined) return
     // Usually the old child has exited; close it in case it is only unresponsive.
-    this.child?.then(token => host.close(token)).catch(() => {})
-    this.child = undefined
-    this.exited = undefined
-    this.buffer = ''
-    this.stderr = ''
-    this.inbox.clear()
+    old.token.then(token => host.close(token)).catch(() => {})
+    // Requests still waiting on it wake up, see it replaced, and are retried.
+    for (const release of old.waiting.values()) release()
   }
 
-  private start(host: Host): Promise<Child> {
-    this.child ??= host
+  /** The current child, started on first use. */
+  private open(host: Host): Pipe {
+    if (this.pipe !== undefined) return this.pipe
+    const token = host
       .open({ argv: [this.spec.command, ...(this.spec.args ?? [])], cwd: this.spec.cwd, env: this.spec.env })
       .then(opened => opened.token)
-    this.child.catch(() => { this.child = undefined })
-    return this.child
+    const pipe: Pipe = { token, exited: undefined, buffer: '', stderr: '', reading: undefined, inbox: new Map(), waiting: new Map() }
+    this.pipe = pipe
+    // A child that could not be started is tried again by the next request.
+    token.catch(() => {
+      if (this.pipe === pipe) this.pipe = undefined
+    })
+    return pipe
   }
 
-  private async write(host: Host, token: Child, message: object): Promise<void> {
+  private async write(host: Host, pipe: Pipe, token: Child, message: object): Promise<void> {
     try {
       await host.send(token, JSON.stringify(message) + '\n')
     } catch (err) {
       // The pipe is gone: the child exited since it last answered.
-      this.exited ??= `writing to ${this.spec.command} failed: ${reason(err)}`
-      throw new Disconnected(this.exited)
+      pipe.exited ??= `writing to ${this.spec.command} failed: ${reason(err)}`
+      throw new Disconnected(pipe.exited)
     }
   }
 
-  private async pull(host: Host, token: Child): Promise<void> {
+  private async pull(host: Host, pipe: Pipe, token: Child): Promise<void> {
     const piece = await host.read(token)
     if ('exit' in piece) {
-      const tail = this.stderr.trim().split('\n').at(-1)
-      this.exited = `${this.spec.command} exited (code ${piece.exit.code ?? piece.exit.signal})${tail ? `: ${tail}` : ''}`
+      const tail = pipe.stderr.trim().split('\n').at(-1)
+      pipe.exited = `${this.spec.command} exited (code ${piece.exit.code ?? piece.exit.signal})${tail ? `: ${tail}` : ''}`
       return
     }
     if (!('text' in piece)) return
     if (piece.stream === 'stderr') {
-      this.stderr = (this.stderr + piece.text).slice(-2000)
+      pipe.stderr = (pipe.stderr + piece.text).slice(-2000)
       return
     }
-    this.buffer += piece.text
-    for (let end = this.buffer.indexOf('\n'); end >= 0; end = this.buffer.indexOf('\n')) {
-      const line = this.buffer.slice(0, end).trim()
-      this.buffer = this.buffer.slice(end + 1)
+    pipe.buffer += piece.text
+    for (let end = pipe.buffer.indexOf('\n'); end >= 0; end = pipe.buffer.indexOf('\n')) {
+      const line = pipe.buffer.slice(0, end).trim()
+      pipe.buffer = pipe.buffer.slice(end + 1)
       if (line === '') continue
       let message: JsonRpcMessage
       try {
@@ -204,8 +236,9 @@ class StdioTransport implements Transport {
         // A request from the server (ping, roots/list): this client serves none.
         const refusal = { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }
         await host.send(token, JSON.stringify(refusal) + '\n')
-      } else if (!this.abandoned.delete(message.id)) {
-        this.inbox.set(message.id, message)
+      } else if (pipe.waiting.has(message.id)) {
+        // A response nobody waits for any more (its request timed out) is dropped.
+        pipe.inbox.set(message.id, message)
       }
     }
   }
@@ -247,7 +280,7 @@ export class InterceptorServer {
         | { interceptors?: unknown; nextCursor?: unknown }
         | undefined
       if (!Array.isArray(result?.interceptors)) throw new Error(`interceptors/list: ${this.name} answered no list of interceptors`)
-      all.push(...(result.interceptors as Descriptor[]))
+      for (const listed of result.interceptors) all.push(descriptor(listed, this.name))
       if (typeof result.nextCursor !== 'string' || result.nextCursor === '') return all
       cursor = result.nextCursor
     }
@@ -282,11 +315,15 @@ export class InterceptorServer {
 
   private connect(host: Host): Promise<void> {
     this.ready ??= (async () => {
-      await this.send(host, 'initialize', {
+      const result = (await this.send(host, 'initialize', {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: { name: 'claude-code-mcp-interceptors', version: '0.1.0' },
-      }, CONNECT_TIMEOUT_MS)
+      }, CONNECT_TIMEOUT_MS)) as { protocolVersion?: unknown } | undefined
+      // Later requests carry the version the server chose. This client uses only initialize
+      // and the two interceptor methods, so it can follow any version.
+      if (typeof result?.protocolVersion !== 'string') throw new Error(`initialize: ${this.name} answered no protocolVersion`)
+      this.transport.negotiated(result.protocolVersion)
       await this.within(host, CONNECT_TIMEOUT_MS, 'notifications/initialized', this.transport.notify(host, 'notifications/initialized'))
     })()
     this.ready.catch(() => { this.ready = undefined })
@@ -319,4 +356,23 @@ export class InterceptorServer {
       )
     })
   }
+}
+
+/**
+ * Checks one entry of interceptors/list. An entry the mod could not run (an unknown type,
+ * hooks it cannot read) is refused here: accepted, it would satisfy policy.include and then
+ * never be invoked.
+ */
+function descriptor(value: unknown, server: string): Descriptor {
+  const listed = (typeof value === 'object' && value !== null ? value : {}) as Partial<Descriptor>
+  if (typeof listed.name !== 'string' || listed.name === '') throw new Error(`interceptors/list: ${server} listed an interceptor without a name`)
+  if (listed.type !== 'validation' && listed.type !== 'mutation' && listed.type !== 'sink') {
+    throw new Error(`interceptors/list: ${server} listed ${listed.name} with the unsupported type ${JSON.stringify(listed.type)}`)
+  }
+  const isHook = (hook: unknown) => {
+    const h = (typeof hook === 'object' && hook !== null ? hook : {}) as { events?: unknown; phase?: unknown }
+    return Array.isArray(h.events) && h.events.every(event => typeof event === 'string') && (h.phase === 'request' || h.phase === 'response')
+  }
+  if (!Array.isArray(listed.hooks) || !listed.hooks.every(isHook)) throw new Error(`interceptors/list: ${server} listed ${listed.name} with hooks the mod cannot read`)
+  return listed as Descriptor
 }
