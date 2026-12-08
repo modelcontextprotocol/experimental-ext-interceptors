@@ -127,6 +127,8 @@ export const register: Register = (on, options) => {
       if (!isRecord(rewritten)) return cannot('The rewritten arguments are not an object.')
       const clash = Object.keys(rewritten).filter(key => RESERVED.includes(key))
       if (clash.length > 0) return cannot(`These argument names are reserved by Claude Code: ${clash.join(', ')}.`)
+      const unsupported = Object.keys(payload).filter(key => key !== 'name' && key !== 'arguments')
+      if (unsupported.length > 0) return cannot(`These request fields cannot be forwarded by Claude Code: ${unsupported.join(', ')}.`)
       forwarded = { ...rewritten, ...reserved } as typeof e
     }
     const ran = await next(forwarded)
