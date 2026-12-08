@@ -101,7 +101,7 @@ export const register: Register = (on, options) => {
     const name = split < 0 ? e.tool.slice(5) : e.tool.slice(split + 2)
 
     const reserved: Record<string, unknown> = {}
-    const args: Record<string, unknown> = {}
+    const args: Record<string, unknown> = Object.create(null)
     for (const [key, value] of Object.entries(e)) (RESERVED.includes(key) ? reserved : args)[key] = value
 
     // Request phase, on the tools/call params as the server would receive them.
