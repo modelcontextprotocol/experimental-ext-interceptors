@@ -22,15 +22,20 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v4
       - name: Set up Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
-      - name: Check formatting
+        # Installs the toolchain pinned in rust/sdk/rust-toolchain.toml.
         run: |
           cd rust/sdk
-          cargo +stable fmt --all -- --check
+          rustup toolchain install --no-self-update
+          rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+      - name: Check formatting
+        # rustfmt.toml uses unstable options, so formatting runs on nightly (same as rust-sdk).
+        run: |
+          cd rust/sdk
+          cargo +nightly fmt --all -- --check
       - name: Run Clippy
         run: |
           cd rust/sdk
-          cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
 
   rust-test:
     name: "Unit Tests"
