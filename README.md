@@ -15,7 +15,7 @@ This repository provides a multi-language reference implementation of the propos
 |----------|-----------|---------|--------|
 | C# | `csharp/sdk/` | `ModelContextProtocol.Interceptors` | In Progress |
 | Go | `go/sdk/` | `github.com/modelcontextprotocol/ext-interceptors/go/sdk` | Planned |
-| Python | `python/sdk/` | `mcp-ext-interceptors` | Planned |
+| Python | `python/sdk/` | `mcp-ext-interceptors` | In Progress |
 | TypeScript | `typescript/sdk/` | `mcp-ext-interceptors` | In progress |
 
 
@@ -63,7 +63,7 @@ To run all language checks regardless of changed files:
    const requiredChecks = {
      python: [
        'Python CI / Linting',
-       'Python CI / Unit Tests (3.10)',
+       'Python CI / Unit Tests (3.11)',
        // ... existing checks ...
        'Python CI / Security Scan'  // ← Add your new check
      ],
