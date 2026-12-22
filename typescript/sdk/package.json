@@ -69,6 +69,9 @@
     "vitest": "^4.1.8"
   },
   "overrides": {
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.8"
+    },
     "vite": "^7.0.0"
   }
 }
