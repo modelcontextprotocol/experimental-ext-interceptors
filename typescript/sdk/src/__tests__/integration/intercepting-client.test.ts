@@ -1,6 +1,6 @@
 // Copyright 2025 The MCP Interceptors Authors. All rights reserved.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InterceptionEvents } from '../../protocol/constants.js';
 import { McpInterceptorValidationException } from '../../protocol/errors.js';
 import { InterceptingMcpClient } from '../../client/intercepting-client.js';
@@ -151,6 +151,38 @@ describe('InterceptingMcpClient', () => {
     expect(backend.lastPromptGet.arguments).toMatchObject({ who: 'world', tagged: 'yes' });
 
     await gateway.close();
+    await interceptor.close();
+    await backend.close();
+  });
+
+  it('close waits for running sinks', async () => {
+    let recorded = false;
+    const interceptor = await connectInterceptorHost([
+      {
+        descriptor: {
+          name: 'slow-sink',
+          type: 'sink',
+          hooks: [{ events: [InterceptionEvents.ToolsCall], phase: 'response' }],
+        },
+        handler: async (params) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          recorded = true;
+          return { type: 'sink', phase: params.phase, recorded: true };
+        },
+      },
+    ]);
+    const backend = await connectEchoBackend();
+    const gateway = new InterceptingMcpClient(backend.client, { interceptorClient: interceptor.client });
+    const closeClient = vi.spyOn(interceptor.client, 'close');
+
+    await gateway.callTool('echo', { message: 'hi' });
+    expect(recorded).toBe(false);
+    const closing = gateway.close();
+    expect(closeClient).not.toHaveBeenCalled();
+    await closing;
+    expect(recorded).toBe(true);
+    expect(closeClient).toHaveBeenCalled();
+
     await interceptor.close();
     await backend.close();
   });

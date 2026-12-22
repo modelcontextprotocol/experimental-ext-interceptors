@@ -4,12 +4,11 @@ import type { Client } from "@modelcontextprotocol/client";
 import { throwChainFailure } from '../protocol/errors.js';
 import type {
   ExecuteChainRequestParams,
-  InterceptorChainResult,
   InterceptorOverrides,
   InterceptorPhase,
   InvokeInterceptorContext,
 } from '../protocol/types.js';
-import { matchesEvent } from './chain-orchestrator.js';
+import { matchesEvent, type InterceptorChainExecution } from './chain-orchestrator.js';
 import { executeInterceptorChainOnClients } from './execute-interceptor-chain-on-clients.js';
 import type { DuplicateInterceptorNamePolicy } from './interceptor-chain-entry.js';
 
@@ -32,6 +31,7 @@ export class InterceptorChainRunner {
   private readonly defaultContext: InvokeInterceptorContext | undefined;
   private readonly duplicateNamePolicy: DuplicateInterceptorNamePolicy | undefined;
   private readonly overrides: Record<string, InterceptorOverrides> | undefined;
+  private readonly runningSinks = new Set<Promise<unknown>>();
 
   constructor(options: InterceptorChainRunnerOptions) {
     this.clients = options.interceptorClients;
@@ -49,12 +49,22 @@ export class InterceptorChainRunner {
     return matchesEvent(this.events, eventName);
   }
 
+  /** True while sinks started by this runner are still running. */
+  get hasRunningSinks(): boolean {
+    return this.runningSinks.size > 0;
+  }
+
+  /** Resolves once the sinks started so far have finished. Never rejects. */
+  async sinksSettled(): Promise<void> {
+    await Promise.all(this.runningSinks);
+  }
+
   async runChainPhase(
     eventName: string,
     phase: InterceptorPhase,
     payload: unknown,
     signal?: AbortSignal,
-  ): Promise<{ payload: unknown; chainResult: InterceptorChainResult }> {
+  ): Promise<{ payload: unknown; chainResult: InterceptorChainExecution }> {
     const currentPayload = payload;
 
     const chainParams: ExecuteChainRequestParams = {
@@ -70,6 +80,10 @@ export class InterceptorChainRunner {
       chainParams,
       { signal, duplicateNamePolicy: this.duplicateNamePolicy, overrides: this.overrides },
     );
+
+    const { sinkResults } = chainResult;
+    this.runningSinks.add(sinkResults);
+    void sinkResults.finally(() => this.runningSinks.delete(sinkResults));
 
     if (chainResult.status !== 'success') {
       return { payload: currentPayload, chainResult };

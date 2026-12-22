@@ -7,6 +7,7 @@ import { InterceptionEvents } from '../protocol/constants.js';
 import type { InvokeInterceptorContext } from '../protocol/types.js';
 import type { GatewayInterceptorClientProvider } from './gateway-interceptor-client-provider.js';
 import type { GatewayMessageContext } from './gateway-message-context.js';
+import type { GatewayResolvedInterceptorClients } from './gateway-resolved-interceptor-clients.js';
 import { runProxiedRequest } from './proxy-request.js';
 
 export interface GatewayProxyConfiguratorOptions {
@@ -54,6 +55,9 @@ export class GatewayProxyConfigurator {
   private readonly timeoutMs?: number;
   private readonly defaultContext?: InvokeInterceptorContext;
   private readonly serverInfo?: Implementation;
+  /** Requests that have finished but still have sinks running. */
+  private readonly draining = new Set<Promise<void>>();
+  private disposed = false;
 
   constructor(options: GatewayProxyConfiguratorOptions) {
     this.backend = options.backendClient;
@@ -115,22 +119,42 @@ export class GatewayProxyConfigurator {
     signal?: AbortSignal,
   ): Promise<T> {
     const resolved = await this.provider.resolve(context, eventName, signal);
+    const chainRunner = this.createChainRunner(resolved.clients);
     try {
       return await runProxiedRequest({
         operation,
         eventName,
         requestParams,
-        chainRunner: this.createChainRunner(resolved.clients),
+        chainRunner,
         signal,
         forward,
       });
     } finally {
-      try {
-        await resolved.dispose();
-      } catch {
-        // A failing per-request client close must not mask the request outcome.
+      if (chainRunner.hasRunningSinks && !this.disposed) {
+        const drained = chainRunner.sinksSettled().then(() => this.disposeResolved(resolved));
+        this.draining.add(drained);
+        void drained.finally(() => this.draining.delete(drained));
+      } else {
+        await this.disposeResolved(resolved);
       }
     }
+  }
+
+  private async disposeResolved(resolved: GatewayResolvedInterceptorClients): Promise<void> {
+    try {
+      await resolved.dispose();
+    } catch {
+      // A failing per-request client close must not mask the request outcome.
+    }
+  }
+
+  /**
+   * Waits for the running sinks of finished requests. A request still in flight
+   * closes its clients as soon as it finishes.
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await Promise.all(this.draining);
   }
 
   private configureTools(server: Server): void {

@@ -284,7 +284,11 @@ export class InterceptingMcpClient {
     return listInterceptors(this.interceptorClient, params);
   }
 
+  /** Closes both clients. Waits for running sinks before closing the interceptor client. */
   async close(): Promise<void> {
-    await Promise.all([this.inner.close(), this.interceptorClient.close()]);
+    await Promise.all([
+      this.inner.close(),
+      this.chainRunner.sinksSettled().then(() => this.interceptorClient.close()),
+    ]);
   }
 }

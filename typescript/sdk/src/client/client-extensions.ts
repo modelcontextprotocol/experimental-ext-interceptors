@@ -3,6 +3,7 @@
 // license that can be found in the LICENSE file.
 import type { Client } from "@modelcontextprotocol/client";
 
+import type { InterceptorChainExecution } from './chain-orchestrator.js';
 import { executeInterceptorChainOnClients } from './execute-interceptor-chain-on-clients.js';
 import { InterceptorRequestMethods } from '../protocol/constants.js';
 import {
@@ -11,7 +12,6 @@ import {
 } from '../protocol/zod-schemas.js';
 import type {
   ExecuteChainRequestParams,
-  InterceptorChainResult,
   InterceptorResult,
   InvokeInterceptorRequestParams,
   ListInterceptorsRequestParams,
@@ -87,6 +87,6 @@ export async function executeInterceptorChainOnClient(
   client: Client,
   params: ExecuteChainRequestParams,
   signal?: AbortSignal,
-): Promise<InterceptorChainResult> {
+): Promise<InterceptorChainExecution> {
   return executeInterceptorChainOnClients([{ client }], params, { signal });
 }
