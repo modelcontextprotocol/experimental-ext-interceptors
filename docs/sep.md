@@ -7,11 +7,11 @@
 - **Sponsor**: Sambhav Kothari (@sambhav)
 - **PR**: https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2624
 
-> **NOTE:** This SEP has been submitted to the main MCP repository as [SEP-2624](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2624); future review and comments happen there. This repo-local copy is the working draft maintained by the [Interceptors Working Group](https://github.com/modelcontextprotocol/experimental-ext-interceptors) and may be revised as upstream review feedback is incorporated. Additional discussion welcome via [GitHub Issues](https://github.com/modelcontextprotocol/experimental-ext-interceptros/issues) or [Discord #interceptors-wg](https://discord.com/channels/1358869848138059966/1474446054291279933).
+> **NOTE:** This SEP has been submitted to the main MCP repository as [SEP-2624](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2624); future review and comments happen there. This repo-local copy is the working draft maintained by the [Interceptors Working Group](https://github.com/modelcontextprotocol/experimental-ext-interceptors) and may be revised as upstream review feedback is incorporated. Additional discussion welcome via [GitHub Issues](https://github.com/modelcontextprotocol/experimental-ext-interceptors/issues) or [Discord #interceptors-wg](https://discord.com/channels/1358869848138059966/1474446054291279933).
 
 ## Abstract
 
-This SEP proposes an interceptor framework for the Model Context Protocol (MCP) that allows context operations to be intercepted, validated, and transformed at key points in the agentic lifecycle. It introduces a new MCP primitive for operations that shape agent context, including MCP-defined operations such as tool invocations, resource access, and prompt handling, as well as other well defined context operations with a standardized interface. Like other MCP primitives, interceptors are deployed as MCP servers and can be invoked by both clients and servers. The framework defines two types of interceptors, validators, which check context and return a pass/fail decision, and mutators, which transform context and return a modified payload. Interceptors follow a deterministic, trust-boundary-aware execution model and are discoverable and invocable through MCP's existing JSON-RPC patterns.
+This SEP proposes an interceptor framework for the Model Context Protocol (MCP) that allows context operations to be intercepted, validated, transformed, and reacted to at key points in the agentic lifecycle. It introduces a new MCP primitive for operations that shape agent context, including MCP-defined operations such as tool invocations, resource access, and prompt handling, as well as other well defined context operations with a standardized interface. Like other MCP primitives, interceptors are deployed as MCP servers and can be invoked by both clients and servers. The framework defines three types of interceptors: validators, which check context and return a pass/fail decision; mutators, which transform context and return a modified payload; and sinks, which react to context without affecting the interaction (e.g., to drive concurrent UX or workflow state). Interceptors follow a deterministic, trust-boundary-aware execution model and are discoverable and invocable through MCP's existing JSON-RPC patterns.
 
 ## Motivation
 
@@ -54,17 +54,17 @@ Unlike framework-specific middleware (e.g., FastAPI middleware, Express.js middl
 
 **3. Sidecar and Service-Based Architecture**
 
-While traditional library-based middleware requires code integration, interceptors support:
+Traditional library-based middleware runs inside the client or server process and is tied to that SDK. Interceptors are MCP servers invoked over an MCP transport, and the expected deployment is out of process:
 
-- **First-party interceptors**: Deployed as code running locally within the server process
-- **Third-party interceptors**: Deployed as separate services that servers call out to
+- **Local interceptors**: Deployed as stdio MCP servers on the same host as the invoking client, server, or proxy
+- **Remote interceptors**: Deployed as Streamable HTTP MCP servers that clients, servers, or proxies call out to
 - **Hybrid approaches**: Mix local and remote interceptors based on security, performance, and organizational requirements
 
 This flexibility is critical for:
 
 - **Security**: Sensitive validation logic can run in isolated, hardened services
 - **Compliance**: Audit logging can be centralized and immutable
-- **Performance**: High-throughput operations can use in-process interceptors while complex policies use dedicated services
+- **Performance**: Latency-sensitive interceptors can run as local stdio servers while complex policies use dedicated services
 
 **4. Well-Defined Invocation Lifecycle**
 
@@ -135,9 +135,11 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 >
 > Example of MCP Lifecycle Events include when `tools/call` is invoked, when `resources/read` returns data, or when `sampling/createMessage` is requested.
 
-An **Interceptor** is an MCP primitive that provides governance for context operations through validation or mutation logic. Like tools, prompts, and resources, interceptors are discoverable, and hosted on MCP servers.
+An **Interceptor** is an MCP primitive that provides governance for context operations through validation or mutation logic. Like tools, prompts, and resources, interceptors are discoverable, and hosted on MCP servers. Interceptors are always invoked over an MCP transport using `interceptors/list` and `interceptor/invoke`; this SEP defines no in-process interceptor API. The expected deployment is out of process, as a stdio or Streamable HTTP MCP server. An SDK MAY connect to an Interceptor Server over an in-memory transport, for example for testing or embedding, and the wire contract is unchanged.
 
-Interceptors come in two types: **Validators** (see [Validator](#validator)) and **Mutators** (see [Mutator](#mutator)).
+An MCP server that hosts interceptors is an **Interceptor Server**. An Interceptor Server SHOULD NOT also expose tools, prompts, or resources. Co-hosting is permitted; the recommendation exists because a server that does both is harder to place in a deployment and to keep out of the request path. An Interceptor Server sits beside the client, server, or proxy that invokes it and is not in the request path between a client and the server whose traffic is being intercepted.
+
+Interceptors come in three types: **Validators** (see [Validator](#validator)), **Mutators** (see [Mutator](#mutator)), and **Sinks** (see [Sink](#sink)).
 
 > **Important: How do Interceptors Differ from Tools?**
 >
@@ -171,7 +173,7 @@ interface Interceptor {
   /**
    * Interceptor operation type
    */
-  type: "validation" | "mutation";
+  type: "validation" | "mutation" | "sink";
 
   /**
    * Hooks: defines which Lifecycle Events and phases trigger this interceptor.
@@ -201,12 +203,15 @@ interface Interceptor {
   /**
    * Failure routing policy (default: false - fail-closed)
    *
-   * Enforce mode:
+   * Active mode:
    * - false (fail-closed): If the interceptor crashes or times out, block the message
    * - true (fail-open): If the interceptor fails, allow the message to proceed
    *
    * Note: In audit mode, the message itself always proceeds (audit never blocks execution).
    * failOpen controls whether audit failures are treated as errors or warnings.
+   *
+   * Sinks: failOpen is ignored. Sink failures never block the message
+   * (see Execution Model).
    */
   failOpen?: boolean;
 
@@ -221,7 +226,7 @@ interface Interceptor {
    * Default: 0 if omitted
    *
    * Tie-breaker: Interceptors with equal priorityHint are ordered alphabetically by name.
-   * For validation interceptors, this field is ignored.
+   * For validation and sink interceptors, this field is ignored.
    *
    * Examples:
    *   priorityHint: -1000                           // Same priority for both phases
@@ -389,6 +394,47 @@ interface MutationResult {
 ```
 
 See [Execution Model](#execution-model) for mutator execution semantics.
+
+#### Sink
+
+A **Sink** is a non-blocking, non-mutating interceptor that reacts to a context operation without affecting the interaction. Sinks MUST NOT block execution and MUST NOT modify the payload; they exist to drive concurrent UX, workflow state, or downstream pipelines based on what the agent is doing.
+
+Common use cases include:
+
+- **Concurrent UX**:
+  - Avatar / character animation driven by conversation mood
+  - Voice-mode style or TTS pipeline switching
+  - Real-time UI affordances surfaced from tool / resource activity
+- **Workflow and indexing**:
+  - Background context indexing of retrieved resources
+  - Triggering of secondary agents or pipelines
+  - Domain-specific telemetry that is not part of the request/response trust check
+
+> **Distinction from observability tooling**: Sinks are not a place to recreate OpenTelemetry or general-purpose logging infrastructure. They are a protocol-level extension point for context-reactive workflows. Telemetry for the interceptor protocol itself SHOULD flow through standard observability tooling; sinks are one of several places implementations MAY wire that tooling in.
+
+> **Distinction from `mode: "audit"`**: Audit mode (see [Execution Model](#execution-model)) is a property of validators and mutators that disables their enforcement while preserving their interface and intent. Sinks are a separate type, with no enforcement interface to disable — they cannot be promoted to affect the interaction, by design. A validator in audit mode still produces validation results; a sink produces a sink result. Implementations MUST reject sinks declared with `mode: "audit"`.
+
+When invoked a sink receives the event payload and MUST return a `SinkResult`. Sinks MUST NOT propose payload changes and SHOULD return immediately, performing any longer-running work asynchronously.
+
+**SinkResult:**
+
+```typescript
+interface SinkResult {
+  // Common Interceptor fields
+  interceptor: string; // Name of the interceptor
+  type: "sink"; // Interceptor type
+  phase: "request" | "response"; // Execution phase
+  durationMs?: number; // Execution time in ms
+  info?: Record<string, unknown>; // Additional interceptor-specific data
+
+  // Sink-specific fields
+  recorded: boolean; // Whether the sink accepted the event (see below)
+}
+```
+
+Because sinks perform their work asynchronously, `recorded: true` is an acknowledgment that the sink accepted the event, not a guarantee that any downstream processing completed. `recorded: false` signals that the sink definitively did not record the event.
+
+See [Execution Model](#execution-model) for sink execution semantics.
 
 ### JSON-RPC Methods
 
@@ -559,6 +605,15 @@ See [Execution Model](#execution-model) for mutator execution semantics.
           },
           required: ["destination"]
         }
+      },
+      {
+        name: "avatar-mood",
+        version: "1.0.0",
+        description: "Drives a UI avatar's mood from LLM completion responses",
+        type: "sink",
+        hooks: [
+          { events: ["llm/completion"], phase: "response" }
+        ]
       }
     ]
   }
@@ -602,6 +657,9 @@ See [Execution Model](#execution-model) for mutator execution semantics.
   jsonrpc: "2.0",
   id: 2,
   result: {
+    interceptor: "example-validator",
+    type: "validation",
+    phase: "request",
     valid: false,
     severity: "error",
     messages: [
@@ -663,6 +721,9 @@ See [Execution Model](#execution-model) for mutator execution semantics.
   jsonrpc: "2.0",
   id: 3,
   result: {
+    interceptor: "example-mutator",
+    type: "mutation",
+    phase: "request",
     modified: true,
     payload: {
       messages: [
@@ -684,7 +745,7 @@ See [Execution Model](#execution-model) for mutator execution semantics.
 
 ##### Invocation Configuration and Context
 
-Interceptors MAY receive configuration and context:
+Interceptors MAY receive configuration and context. Configuration is passed on each invocation so that Interceptor Servers can remain stateless. If `config` is omitted, the interceptor's own defaults apply. An interceptor MAY omit `configSchema` from its descriptor, or declare `{ type: "object", additionalProperties: false }` with no properties, to indicate that it exposes no invoker-controlled settings.
 
 ```typescript
 interface InterceptorInvocationParams {
@@ -720,7 +781,7 @@ interface InterceptorInvocationParams {
     sessionId?: string;
 
     // FUTURE: Interceptor state propagation
-    // Allows interceptor to share state through the chain
+    // Allows interceptor to share state across interceptors
     // This field is reserved for future enhancement
     interceptorState?: Record<string, unknown>;
   };
@@ -735,6 +796,7 @@ When an interceptor is invoked with `timeoutMs` specified:
 - A timeout error MUST be returned with code `-32000` (Server error)
 - Interceptors in audit mode that timeout MUST be logged but MUST NOT block the main flow
 - When `failOpen` is `true`, a timed-out interceptor MUST allow the message to proceed
+- A timed-out sink MUST be treated like any other sink failure: swallowed, never blocking the main flow
 
 ```typescript
 // Timeout error response
@@ -776,13 +838,14 @@ Interceptor invocation errors follow standard JSON-RPC error format:
 
 > **Execution Model Summary:**
 >
-> - **Sending**: Mutate → Validate → Send. A mutation error MUST halt the chain before validation runs.
-> - **Receiving**: Validate → Mutate → Process. A validation error MUST prevent mutations from running.
-> - **Mutations**: Sequential by `priorityHint` (alphabetical tie-break). MUST be atomic — the entire chain succeeds or none apply.
+> - **Sending**: Mutate → Validate → Sink → Send. A mutation error MUST halt execution before validation or sinks run.
+> - **Receiving**: Validate → Mutate → Sink → Process. A validation error MUST prevent mutations and sinks from running; a mutation error MUST halt execution before sinks run.
+> - **Mutations**: Sequential by `priorityHint` (alphabetical tie-break). MUST be atomic — all mutations succeed or none apply.
 > - **Validations**: Parallel. Only `severity: "error"` blocks; `"warn"` and `"info"` MUST NOT block.
-> - **Audit Mode**: Interceptors in audit mode MUST NOT block execution regardless of results.
-> - **failOpen: true**: If an interceptor fails (crash/timeout), the message MUST be allowed to proceed.
-> - **failOpen: false** (default): If an interceptor fails, the message MUST be blocked.
+> - **Sinks**: Parallel, fire-and-forget. MUST NOT block execution regardless of result or failure.
+> - **Audit Mode** (validators / mutators only): Interceptors in audit mode MUST NOT block execution regardless of results.
+> - **failOpen: true**: If a validator or mutator fails (crash/timeout), the message MUST be allowed to proceed.
+> - **failOpen: false** (default): If a validator or mutator fails, the message MUST be blocked.
 
 The execution model follows a **Trust-Boundary-Aware Pattern** where validation acts as a security gate.
 
@@ -793,47 +856,53 @@ Execution order depends on data flow direction:
 **Sending Data (Client → Server or Server → Client):**
 
 ```
-Mutate (sequential) → Validate (parallel) → Send
+Mutate (sequential) → Validate (parallel) → Sink (parallel, fire-and-forget) → Send
 ```
 
 - Mutations MUST run sequentially to prepare/sanitize data
 - Validations MUST run after mutations to verify before crossing boundary
+- Sinks MUST run after validations pass, in parallel, and MUST NOT block sending
 
 **Receiving Data (Server ← Client or Client ← Server):**
 
 ```
-Receive → Validate (parallel) → Mutate (sequential)
+Receive → Validate (parallel) → Mutate (sequential) → Sink (parallel, fire-and-forget) → Process
 ```
 
 - Validations MUST run first as a security barrier (can block)
 - Mutations MUST run only after all validations pass
+- Sinks MUST run only after all mutations succeed, receive the mutated (e.g., sanitized) payload, run in parallel, and MUST NOT block processing. This ensures sinks cannot bypass sanitizing mutations such as PII redaction
 
 Implementations MUST follow this trust-boundary-aware ordering when executing interceptors to ensure validation guards every boundary crossing.
 
 **Interceptor Type Behaviors**
 
-| Type           | Execution  | Failure Behavior                      | Ordering                                          | Audit Mode                                |
-| -------------- | ---------- | ------------------------------------- | ------------------------------------------------- | ----------------------------------------- |
-| **Mutation**   | Sequential | Chain halts, returns last valid state | By `priorityHint` (low→high), then alphabetically | Shadow mutations: compute but don't apply |
-| **Validation** | Parallel   | `severity: "error"` rejects request   | None (parallel)                                   | Log violations without blocking           |
+| Type           | Execution                 | Failure Behavior                          | Ordering                                          | Audit Mode                                |
+| -------------- | ------------------------- | ----------------------------------------- | ------------------------------------------------- | ----------------------------------------- |
+| **Mutation**   | Sequential                | Execution halts, returns last valid state | By `priorityHint` (low→high), then alphabetically | Shadow mutations: compute but don't apply |
+| **Validation** | Parallel                  | `severity: "error"` rejects request       | None (parallel)                                   | Log violations without blocking           |
+| **Sink**       | Parallel, fire-and-forget | Swallowed; never blocks execution         | None (parallel)                                   | N/A — sinks have no enforcement to audit  |
 
 Key semantics:
 
-- Mutations MUST be atomic: the entire chain succeeds or none of the mutations apply
+- Mutations MUST be atomic: all mutations succeed or none of them apply
 - Validations with `severity: "warn"` or `"info"` MUST NOT block execution
 - Only validations with `severity: "error"` MUST block execution
 - Interceptors in audit mode MUST NOT block execution regardless of results
+- Sinks MUST NOT block execution regardless of result or failure; implementations MUST swallow sink errors
+- Implementations MUST reject sinks declared with `mode: "audit"` (audit mode is meaningless for non-enforcing types)
 
 #### Priority Resolution
 
-When ordering mutations, the invoker resolves phase-specific priorities. If the chain entry has `overrides.priorityHint`, it takes precedence over the interceptor's declared default:
+When ordering mutations, the invoker resolves phase-specific priorities. If the invoker's overrides for an interceptor include `priorityHint`, it takes precedence over the interceptor's declared default:
 
 ```typescript
 function resolvePriority(
-  entry: ChainEntry,
+  interceptor: Interceptor,
+  overrides: InterceptorOverrides | undefined,
   phase: "request" | "response",
 ): number {
-  const hint = entry.overrides?.priorityHint ?? entry.interceptor.priorityHint;
+  const hint = overrides?.priorityHint ?? interceptor.priorityHint;
   if (hint === undefined) return 0;
   if (typeof hint === "number") return hint;
   return hint[phase] ?? 0;
@@ -895,7 +964,7 @@ sequenceDiagram
 
     Note over App,Server: CLIENT REQUEST (Sending)
     App->>Client: tools/call request
-    Client->>Client: Discover interceptor via interceptor/list<br/>Order mutations by priority
+    Client->>Client: Discover interceptor via interceptors/list<br/>Order mutations by priority
 
     Note over Client,MW2: STEP 1: Mutations (Sequential)
     Client->>MW1: interceptor/invoke<br/>(pii-redactor, priority=10)
@@ -939,7 +1008,7 @@ sequenceDiagram
     Note over Client,Tool: SERVER REQUEST (Receiving)
     Client->>Server: tools/call request
     Note over Client,Server: ═══ TRUST BOUNDARY ═══
-    Server->>Server: Discover interceptor via interceptor/list<br/>Order mutations by priority
+    Server->>Server: Discover interceptor via interceptors/list<br/>Order mutations by priority
 
     Note over Server,MW2: STEP 1: Validation (Parallel)<br/>Trust Boundary Check
     par Validation after receiving
@@ -1044,20 +1113,20 @@ sequenceDiagram
     Note over App,Tool: Validation guards both sides of trust boundary
 ```
 
-#### Chain Execution
+#### Executing Multiple Interceptors
 
-Chain execution is a **convenience utility**, provided by SDKs to enforce the execution model defined above. Its purpose is to execute interceptors — potentially hosted across N MCP servers — in a way that enforces the trust-boundary-aware ordering, type-specific execution semantics, and failure behaviors.
+An invoker MAY apply zero or more interceptors, potentially hosted across N MCP servers, to a Lifecycle Event. How it applies them is local to the invoker: the set of interceptors, their order, and their overrides are invoker-owned state, not an MCP primitive. This SEP defines no chain resource, chain identifier, chain discovery method, or aggregate invocation method. Each interceptor MUST be invoked independently with `interceptor/invoke` on the server that advertised it via `interceptors/list`.
 
-> Important: The execution model defined above MUST be followed by all implementations, whether invoking interceptors individually via `interceptor/invoke` or using this convenience utility.
+> Important: The execution model defined above MUST be followed by all implementations. SDKs MAY provide orchestration helpers over these steps; such helpers are implementation conveniences, not wire protocol.
 
 ##### Capability vs Policy
 
-The chain distinguishes between two layers of interceptor configuration:
+The execution model distinguishes between two layers of interceptor configuration:
 
 - **Capability** (server-declared): The interceptor's type, hooks, and `configSchema` as advertised via `interceptors/list`. These describe what the interceptor *can* do.
-- **Policy** (invoker-declared): Execution parameters such as `failOpen`, `priorityHint`, `mode`, `timeoutMs`, and hook narrowing that the invoker provides via `overrides` on each chain entry. These describe how the interceptor *should* behave in a specific deployment.
+- **Policy** (invoker-declared): Execution parameters such as `failOpen`, `priorityHint`, `mode`, `timeoutMs`, and hook narrowing that the invoker provides via `overrides` for each interceptor. These describe how the interceptor *should* behave in a specific deployment.
 
-Interceptor servers declare **defaults** for policy fields (`failOpen`, `priorityHint`, `mode`) alongside their capabilities. Invokers MAY provide **overrides** per-interceptor in the chain to adjust execution policy. When an override is present, it takes precedence over the server-declared default. Hook overrides can only **narrow** the set of events (restrict to a subset of declared hooks), never **widen** (add events the interceptor does not declare). Implementations MUST reject override hooks that reference events not present in the interceptor's declared hooks.
+Interceptor servers declare **defaults** for policy fields (`failOpen`, `priorityHint`, `mode`) alongside their capabilities. Invokers MAY provide **overrides** per interceptor to adjust execution policy. When an override is present, it takes precedence over the server-declared default. Hook overrides can only **narrow** the set of events (restrict to a subset of declared hooks), never **widen** (add events the interceptor does not declare). Implementations MUST reject override hooks that reference events not present in the interceptor's declared hooks.
 
 This separation enables:
 
@@ -1070,68 +1139,24 @@ This separation enables:
 The orchestration pattern is as follows:
 
 1. **Discover:** Call `interceptors/list` on one or more MCP servers to collect all registered interceptors.
-2. **Resolve Policy:** For each chain entry, merge `overrides` with interceptor defaults (overrides take precedence). Filter entries whose override `hooks` exclude the current event/phase.
+2. **Select and Resolve Policy:** From the discovered interceptors, take the set the invoker has chosen to apply. For each selected interceptor, merge `overrides` with interceptor defaults (overrides take precedence). Exclude any interceptor whose declared `hooks`, or narrowed override `hooks` if present, do not match the current event/phase.
 3. **Sort:** Order mutations by resolved `priorityHint` (ascending, with alphabetical tie-breaking by interceptor name).
 4. **Order by Trust Boundary:** Apply the trust-boundary-aware execution model — mutations before validations when sending, validations before mutations when receiving.
-5. **Execute:** Call `interceptor/invoke` on the appropriate MCP server for each interceptor, applying resolved `failOpen`, `mode`, and `timeoutMs`. Mutations MUST be invoked sequentially (each receiving the output of the previous). Validations MAY be invoked in parallel.
-6. **Aggregate:** Collect all results, assembling the final payload and validation summary.
+5. **Execute:** Call `interceptor/invoke` on the appropriate MCP server for each interceptor, applying resolved `failOpen`, `mode`, and `timeoutMs`. Mutations MUST be invoked sequentially (each receiving the output of the previous). Validations MAY be invoked in parallel. Sinks MUST be dispatched without awaiting their completion. The invoker MAY also impose an aggregate timeout covering all validators and mutators applied to one operation; if it is exceeded, the invoker MUST cancel the remaining validator and mutator invocations and treat the operation as timed out. Sinks MUST be excluded from any aggregate timeout.
+6. **Aggregate:** Collect all validator and mutator results, assembling the final payload and validation summary. Sink results, if collected, MUST be consumed asynchronously and MUST NOT delay the operation.
 
 SDK libraries are expected to provide reference implementations of this orchestration logic so that individual applications do not need to implement it from scratch.
 
-##### Interceptor Chain
+##### Invoker Overrides
 
-The chain is constructed from interceptor entries, each describing an interceptor and the server that hosts it:
+Overrides are invoker-local configuration associated with a discovered interceptor. The overrides object itself is not sent to the interceptor server; the invoker applies the resolved values, and the resolved `timeoutMs` is passed as `InterceptorInvocationParams.timeoutMs` on each invocation so that the server-side cancellation behavior in [Invocation Configuration and Context](#invocation-configuration-and-context) applies.
 
 ```typescript
-interface InterceptorChain {
-  /**
-   * All interceptor entries in the chain, collected from one or more servers.
-   * Entries are merged and ordered by the chain
-   * according to the execution model.
-   */
-  entries: ChainEntry[];
-
-  /**
-   * Execute the chain for a given event and phase.
-   */
-  execute(params: ChainExecutionParams): ChainExecutionResult;
-}
-
-interface ChainEntry {
-  /**
-   * The interceptor descriptor (as returned by interceptors/list).
-   * Contains the interceptor's capabilities and author-declared defaults.
-   */
-  interceptor: {
-    name: string;
-    type: "mutation" | "validation";
-    hooks: Array<{
-      events: InterceptionEvent[];
-      phase: "request" | "response";
-    }>;
-    priorityHint?: number | { request?: number; response?: number };
-    mode?: "active" | "audit";
-    failOpen?: boolean;
-  };
-
-  /**
-   * The MCP server that hosts this interceptor.
-   * Used to route interceptor/invoke calls to the correct server.
-   * The concrete type is implementation-specific.
-   */
-  server: MCPServerConnection;
-
-  /**
-   * Optional invoker-side overrides for this interceptor's execution policy.
-   * Fields present here take precedence over the interceptor's declared defaults.
-   */
-  overrides?: InterceptorOverrides;
-}
-
 interface InterceptorOverrides {
   /**
    * Override failure routing policy for this interceptor.
    * Takes precedence over the interceptor's declared failOpen default.
+   * Ignored for sink interceptors: an override cannot make a sink failure block.
    */
   failOpen?: boolean;
 
@@ -1153,7 +1178,8 @@ interface InterceptorOverrides {
   /**
    * Per-interceptor timeout in milliseconds.
    * If exceeded, the interceptor is cancelled and the resolved failOpen
-   * determines whether the message proceeds or is blocked.
+   * determines whether the message proceeds or is blocked. For sinks, the
+   * timeout only bounds the sink's own invocation; it never blocks the message.
    */
   timeoutMs?: number;
 
@@ -1171,123 +1197,12 @@ interface InterceptorOverrides {
 }
 ```
 
-###### ChainExecutionParams
-
-```typescript
-interface ChainExecutionParams {
-  /**
-   * Lifecycle event (hook) and phase for this chain
-   */
-  event: InterceptionEvent;
-  phase: "request" | "response";
-
-  /**
-   * The payload to pass through the interceptor chain
-   */
-  payload: unknown;
-
-  /**
-   * Optional: restrict chain to specific interceptors by name
-   */
-  interceptors?: string[];
-
-  /**
-   * Optional: per-interceptor configuration overrides
-   */
-  config?: Record<string, Record<string, unknown>>;
-
-  /**
-   * Optional: timeout for the entire chain in milliseconds
-   * implementations MUST cancel the entire chain if the aggregate timeout is exceeded.
-   */
-  timeoutMs?: number;
-
-  /**
-   * Optional: context passed to all interceptors
-   */
-  context?: {
-    principal?: {
-      type: "user" | "service" | "anonymous";
-      id?: string;
-    };
-    traceId?: string;
-    timestamp: string;
-  };
-}
-```
-
-###### ChainExecutionResult
-
-```typescript
-interface ChainExecutionResult {
-  /**
-   * Overall chain execution status
-   */
-  status: "success" | "validation_failed" | "mutation_failed" | "timeout";
-
-  /**
-   * Lifecycle event (hook) and phase for this chain
-   */
-  event: InterceptionEvent;
-  phase: "request" | "response";
-
-  /**
-   * Results from all executed interceptors
-   */
-  results: Array<{
-    interceptor: string;
-    type: "mutation" | "validation";
-    phase: "request" | "response";
-    // Mutation-specific fields
-    modified?: boolean;
-    payload?: unknown;
-    // Validation-specific fields
-    valid?: boolean;
-    severity?: "error" | "warn" | "info";
-    messages?: Array<{ message: string; severity: "error" | "warn" | "info" }>;
-    // Audit mode
-    mode?: "audit";
-    info?: Record<string, unknown>;
-    // Timing
-    durationMs: number;
-  }>;
-
-  /**
-   * Final payload after all mutations (if chain completed)
-   */
-  finalPayload?: unknown;
-
-  /**
-   * Validation summary
-   */
-  validationSummary: {
-    errors: number;
-    warnings: number;
-    infos: number;
-  };
-
-  /**
-   * Total execution time
-   */
-  totalDurationMs: number;
-
-  /**
-   * If chain was aborted, details about where and why
-   */
-  abortedAt?: {
-    interceptor: string;
-    reason: string;
-    type: "validation" | "mutation" | "timeout";
-  };
-}
-```
-
-##### Example Interceptor Chain
+##### Example: Interceptors for a `tools/call` Event
 
 For a `tools/call` event, assume the following interceptor are available:
 
 ```typescript
-// From interceptor/list response:
+// From interceptors/list response:
 [
   {
     name: "pii-redactor",
@@ -1345,12 +1260,12 @@ For a `tools/call` event, assume the following interceptor are available:
 ];
 ```
 
-##### Example: Chain Entries with Overrides
+##### Example: Invoker Overrides
 
-The following example shows how invoker-side overrides adjust execution policy without modifying interceptor servers:
+The following example shows how invoker-side overrides adjust execution policy without modifying interceptor servers. Each entry pairs a discovered interceptor descriptor, the server that advertised it, and the invoker's overrides:
 
 ```typescript
-// Chain entries with invoker overrides applied:
+// Discovered interceptors with invoker overrides applied:
 [
   {
     interceptor: {
@@ -1446,10 +1361,10 @@ CLIENT RESPONSE (Receiving):
 
 ##### Error Handling
 
-Interceptor chains MUST handle errors based on type:
+Invokers MUST handle errors based on interceptor type:
 
 ```typescript
-// Mutation failure: Chain MUST halt immediately
+// Mutation failure (active mode, failOpen: false): Execution MUST halt immediately
 {
   error: {
     code: -32603,
@@ -1507,10 +1422,10 @@ During initialization, servers declare interceptor support:
 
 **Status**: Reserved for future specification
 
-Inspired by gRPC interceptors and OpenTelemetry context propagation, future versions may support enrichable interceptor state that flows through the entire chain. This would enable:
+Inspired by gRPC interceptors and OpenTelemetry context propagation, future versions may support enrichable interceptor state that flows across all interceptors applied to an operation. This would enable:
 
 - **State Sharing**: Early interceptor can enrich context for downstream interceptor
-- **Cross-Cutting Data**: Authentication, rate limiting, and audit data flows through chain
+- **Cross-Cutting Data**: Authentication, rate limiting, and audit data flows across interceptors
 - **Trace Correlation**: Distributed tracing baggage propagates automatically
 - **Deadline Propagation**: Timeout context flows through nested operations
 
@@ -1518,7 +1433,7 @@ Inspired by gRPC interceptors and OpenTelemetry context propagation, future vers
 
 ```typescript
 // FUTURE: Enhanced context with state propagation
-interface InterceptorChainContext {
+interface InterceptorExecutionContext {
   // Immutable request context (set by initiator, read-only)
   readonly request: {
     principal?: {
@@ -1532,7 +1447,7 @@ interface InterceptorChainContext {
     sessionId?: string;
   };
 
-  // Mutable interceptor state (enriched by interceptor during chain execution)
+  // Mutable interceptor state (enriched by interceptors during execution)
   // Each interceptor can read and write to this shared state
   interceptorState?: Record<string, unknown>;
 
@@ -1647,24 +1562,38 @@ This feature would be opt-in and backward compatible, with interceptor that don'
 
 ### Design Decisions
 
-**1. Separation of Validation and Mutation**
+**1. Separation of Validation, Mutation, and Sink**
 
-We explicitly separate validation and mutation interceptor types rather than combining them because:
+We explicitly separate the three interceptor types rather than collapsing them because each has a distinct intent and execution profile:
 
-- **Clear intent**: Users know immediately what an interceptor does
+- **Clear intent**: Users know immediately what an interceptor does — gate (validation), transform (mutation), or react (sink)
 - **Simpler implementation**: Each type has focused logic
-- **Better error handling**: Validation failures vs mutation failures have different semantics
-- **Performance**: Validations can run in parallel, mutations run sequentially
-- **Clear execution model**: Validation guards boundaries, mutations transform data
+- **Better error handling**: Validation failures, mutation failures, and sink failures have different semantics
+- **Performance**: Validations and sinks can run in parallel; mutations run sequentially
+- **Clear execution model**: Validation guards boundaries, mutations transform data, sinks react without affecting the interaction
 
-**Audit Mode for Both Types**
+**Audit Mode for Validators and Mutators**
 
-Instead of a separate observability type, both validators and mutators support audit mode:
+Validators and mutators support a `mode: "audit"` flag that disables enforcement while preserving their interface:
 
-- **Validators in audit mode**: Log violations without blocking (non-blocking observability)
-- **Mutators in audit mode**: Compute transformations without applying them (shadow mutations for testing)
+- **Validators in audit mode**: Log violations without blocking
+- **Mutators in audit mode**: Compute transformations without applying them (shadow mutations for testing / dry-runs)
 
-This approach is simpler and more flexible than a separate observability type
+Audit mode is a property of enforcement interceptors that lets them run in a non-enforcing posture. It is distinct from the sink type.
+
+**Why Sinks Are a Separate Type, Not Just `audit` on Validators**
+
+Sinks model interceptors that *structurally* cannot affect the interaction — avatar drivers, voice-mode triggers, real-time UI affordances, background indexing. Audit mode does not fit this shape:
+
+- Audit-mode validators still produce validation results (`valid`, `severity`, `messages`); a sink does not
+- Audit-mode mutators still propose payload changes (shadow mutations); a sink does not
+- Audit mode implies a promotion path ("flip the flag and it enforces"); sinks have no enforcement to promote to, by design
+
+A separate type makes the intent legible at the boundary and prevents accidental conflation between dry-run testing of a guardrail and a first-class context-reactive workflow.
+
+**Why "Sink" and Not "Observability"**
+
+The original draft of this SEP used the name `observability` for this third type. We deliberately renamed it to `sink` to avoid implying overlap with OpenTelemetry or general-purpose logging infrastructure. Sinks are a protocol-level extension point for context-reactive workflows; telemetry for the interceptor protocol itself flows through standard observability tooling and is orthogonal.
 
 **2. Validation as Trust Boundary Guard**
 
@@ -1688,7 +1617,7 @@ Alternative (global fixed ordering) rejected as too rigid for phase-aware operat
 
 **4. Separation of Capability and Policy**
 
-The chain separates interceptor **capability** (what the server advertises) from execution **policy** (what the invoker configures via `overrides`):
+The execution model separates interceptor **capability** (what the server advertises) from execution **policy** (what the invoker configures via `overrides`):
 
 - **Deployment flexibility**: The same interceptor can run in audit mode in staging and active mode in production without server changes
 - **SLO adaptation**: Platform teams adjust `failOpen` and `timeoutMs` per-deployment based on reliability requirements
@@ -1702,7 +1631,8 @@ Alternative (policy only at server side) rejected because enterprise deployments
 - **Hook-Based Targeting**: Interceptors declare specific hooks (vs. all traffic) for performance and security
 - **Severity Levels** (info/warn/error): Graduated response vs. binary pass/fail enables audit logging without blocking
 - **Replace vs. Patch**: Mutations replace entire payloads (vs. JSON Patch) for simplicity and atomicity
-- **Method Names**: `interceptor/list` and `interceptor/invoke` mirror MCP patterns (`tools/list`, etc.)
+- **Method Names**: `interceptors/list` follows the plural namespace of `tools/list` and `resources/read`. `interceptor/invoke` is singular; aligning it to `interceptors/invoke` is under WG consideration
+- **No Chain Primitive**: Multi-interceptor execution is invoker-local. Earlier drafts defined a chain first as a protocol method and then as an SDK utility; both were removed because the wire protocol needs only `interceptors/list` and `interceptor/invoke`, and an aggregate chain object invited implementations to diverge
 - **"info" Field**: Used instead of "metadata" to avoid confusion with MCP's `_meta` protocol metadata
 - **Cross-Boundary Support**: Client and server interceptors enable defense-in-depth and zero-trust architecture
 
@@ -1726,7 +1656,7 @@ This SEP is fully backward compatible:
 
 1. **Optional Capability**: Interceptors are an OPTIONAL server capability. Servers without interceptor support MUST continue to work unchanged.
 
-2. **No Protocol Changes**: Existing JSON-RPC methods MUST NOT be modified. Interceptors add new methods (`interceptors/list`, `interceptors/invoke`) without changing existing ones.
+2. **No Protocol Changes**: Existing JSON-RPC methods MUST NOT be modified. Interceptors add new methods (`interceptors/list`, `interceptor/invoke`) without changing existing ones.
 
 3. **Client Compatibility**: Clients that do not support interceptors MUST be able to communicate with interceptor-enabled servers. Interceptors MAY run transparently on the server side.
 
@@ -1749,7 +1679,7 @@ A compromised interceptor could:
 
 **Mitigations:**
 
-- Interceptor runs in the same trust domain as the server/client
+- Deploy interceptors out of process (stdio or Streamable HTTP), so they do not share the invoker's memory and see only what the invoker sends in each invocation (`payload`, `config`, `context`) and transport-level metadata. An Interceptor Server embedded over an in-memory transport shares the invoker's process and gets no such isolation. A local stdio interceptor still inherits the environment and filesystem access of the process that launches it, so it SHOULD be isolated accordingly
 - Organizations must vet interceptor before deployment
 - Interceptor should be sandboxed where possible
 - Audit logging of all interceptor invocations
@@ -1760,13 +1690,13 @@ A compromised interceptor could:
 Attackers might try to bypass interceptor validation:
 
 - Send requests directly to underlying services
-- Exploit interceptor chain ordering
+- Exploit interceptor ordering
 
 **Mitigations:**
 
 - Interceptor enforcement must be at the transport layer
 - Server-side interceptor is mandatory for requests entering the trust boundary
-- Interceptor chain order must be explicitly configured and immutable
+- Interceptor order must be explicitly configured and immutable
 
 **3. Information Disclosure**
 
@@ -1817,9 +1747,9 @@ Interceptor mutation could be used to inject unauthorized operations:
 
 2. **Defense in Depth**: Interceptors SHOULD be deployed at both client and server boundaries
 
-3. **Audit Everything**: Implementations SHOULD log all interceptor invocations, including payloads (with PII redaction)
+3. **Audit Everything**: Implementations SHOULD log all interceptor invocations, including payloads (with PII redaction). For each invocation, the log SHOULD include the resolved `mode` and `failOpen`, and whether each value came from an invoker override or the interceptor's declared default
 
-4. **Fail Secure**: Interceptors MUST default to `failOpen: false` (fail-closed). Implementations MUST reject requests when interceptors fail unless explicitly configured otherwise.
+4. **Fail Secure**: Validators and mutators MUST default to `failOpen: false` (fail-closed). Implementations MUST reject requests when validators or mutators fail unless explicitly configured otherwise. Sinks are exempt: they are non-enforcing by design, and their failures MUST be swallowed (see [Execution Model](#execution-model)).
 
 5. **Input Validation**: Interceptor configuration and payloads MUST be validated before processing
 
@@ -1859,7 +1789,7 @@ A universal interceptor runtime that enables teams to deploy and manage intercep
 ```yaml
 # interceptor-config.yaml
 interceptors:
-  # Local interceptor: runs in-process
+  # Local interceptor: stdio MCP server on the same host
   - name: pii-redactor
     type: mutation
     transport: local
@@ -1868,7 +1798,7 @@ interceptors:
     config:
       patterns: ["email", "ssn", "phone"]
 
-  # Remote interceptor: calls external service
+  # Remote interceptor: Streamable HTTP MCP server
   - name: security-scanner
     type: validation
     transport: remote
@@ -1877,7 +1807,7 @@ interceptors:
     headers:
       Authorization: "Bearer ${SECURITY_TOKEN}"
 
-  # Local TypeScript interceptor
+  # Local TypeScript interceptor: stdio MCP server
   - name: rate-limiter
     type: validation
     transport: local
