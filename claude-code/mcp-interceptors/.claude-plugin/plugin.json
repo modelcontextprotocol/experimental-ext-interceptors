@@ -1,0 +1,14 @@
+{
+  "name": "mcp-interceptors",
+  "version": "0.1.0",
+  "description": "Experimental: runs SEP-2624 interceptors from your interceptor servers around the MCP tool calls Claude Code makes.",
+  "license": "Apache-2.0",
+  "userConfig": {
+    "config": {
+      "type": "string",
+      "title": "Configuration file",
+      "description": "Path to the interceptor configuration (interceptorServers and policy, as an InterceptorProxy config). Leave empty to use MCP_INTERCEPTORS_CONFIG or .claude/mcp-interceptors.json.",
+      "default": ""
+    }
+  }
+}
