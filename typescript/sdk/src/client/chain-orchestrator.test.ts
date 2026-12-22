@@ -337,8 +337,147 @@ describe('executeInterceptorChain', () => {
     );
 
     expect(result.status).toBe('success');
-    expect(result.results).toHaveLength(1);
-    expect(result.results[0]).toMatchObject({ type: 'sink', recorded: false });
+    expect(result.results).toHaveLength(0);
+    expect(await result.sinkResults).toMatchObject([
+      { type: 'sink', interceptor: 'failing-sink', recorded: false },
+    ]);
+  });
+
+  it.each(['request', 'response'] as const)('does not wait for sinks in the %s phase', async (phase) => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let sinkFinished = false;
+
+    const result = await runChain(
+      [
+        createEntry('slow-sink', 'sink', async () => {
+          await released;
+          sinkFinished = true;
+          return { type: 'sink', phase, recorded: true };
+        }),
+      ],
+      { event: InterceptionEvents.ToolsCall, phase, payload: {} },
+    );
+
+    expect(result.status).toBe('success');
+    expect(sinkFinished).toBe(false);
+
+    release();
+    expect(await result.sinkResults).toMatchObject([{ interceptor: 'slow-sink', recorded: true }]);
+  });
+
+  it('does not apply the chain timeout to sinks', async () => {
+    const result = await runChain(
+      [
+        createEntry('slow-sink', 'sink', async (_req, signal) => {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          signal?.throwIfAborted();
+          return { type: 'sink', phase: 'request', recorded: true };
+        }),
+      ],
+      { event: InterceptionEvents.ToolsCall, phase: 'request', payload: {}, timeoutMs: 20 },
+    );
+
+    expect(result.status).toBe('success');
+    expect(await result.sinkResults).toMatchObject([{ recorded: true }]);
+  });
+
+  it('gives sinks their own copy of the payload', async () => {
+    const payload = { value: 'original' };
+    let seen: unknown;
+    const result = await runChain(
+      [
+        createEntry('late-reader', 'sink', async (req) => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          seen = req.payload;
+          return { type: 'sink', phase: 'request', recorded: true };
+        }),
+      ],
+      { event: InterceptionEvents.ToolsCall, phase: 'request', payload },
+    );
+
+    payload.value = 'changed by the caller';
+    await result.sinkResults;
+    expect(seen).toEqual({ value: 'original' });
+  });
+
+  it('caller cancellation before sinks run rejects the chain', async () => {
+    const controller = new AbortController();
+    let sinkRan = false;
+    await expect(
+      runChain(
+        [
+          createEntry('canceller', 'validation', () => {
+            controller.abort();
+            return validationSuccess('request');
+          }),
+          createEntry('sink-1', 'sink', () => {
+            sinkRan = true;
+            return { type: 'sink', phase: 'request', recorded: true };
+          }),
+        ],
+        { event: InterceptionEvents.ToolsCall, phase: 'request', payload: {} },
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sinkRan).toBe(false);
+  });
+
+  it.each([
+    { type: 'mutation', phase: 'request', modified: false },
+    { type: 'sink', phase: 'request', recorded: true },
+  ] as InterceptorResult[])('blocks when a validator returns a $type result', async (wrong) => {
+    const run = (options: { failOpen?: boolean; mode?: Interceptor['mode'] }) =>
+      runChain([createEntry('policy', 'validation', () => ({ ...wrong }), options)], {
+        event: InterceptionEvents.ToolsCall,
+        phase: 'request',
+        payload: {},
+      });
+
+    const blocked = await run({});
+    expect(blocked.status).toBe('validation_failed');
+    expect(blocked.abortedAt).toMatchObject({ interceptor: 'policy', type: 'validation' });
+    expect(blocked.abortedAt?.reason).toContain(`'${wrong.type}'`);
+
+    expect((await run({ failOpen: true })).status).toBe('success');
+    expect((await run({ mode: 'audit' })).status).toBe('success');
+  });
+
+  it('fails when a mutator returns a sink result', async () => {
+    const result = await runChain(
+      [createEntry('redactor', 'mutation', () => ({ type: 'sink', phase: 'request', recorded: true }))],
+      { event: InterceptionEvents.ToolsCall, phase: 'request', payload: {} },
+    );
+    expect(result.status).toBe('mutation_failed');
+    expect(result.abortedAt?.interceptor).toBe('redactor');
+  });
+
+  it.each([
+    ['blocks', () => validationFailure('request', { message: 'no', severity: 'error' }), 'validation_failed'],
+    [
+      'crashes',
+      () => {
+        throw new Error('boom');
+      },
+      'mutation_failed',
+    ],
+  ] as const)('applies no mutations when a later mutator %s', async (_label, second, status) => {
+    const result = await runChain(
+      [
+        createEntry(
+          'first',
+          'mutation',
+          () => ({ type: 'mutation', phase: 'request', modified: true, payload: { value: 'changed' } }),
+          { priorityHint: 1 },
+        ),
+        createEntry('second', 'mutation', second, { priorityHint: 2 }),
+      ],
+      { event: InterceptionEvents.ToolsCall, phase: 'request', payload: { value: 'original' } },
+    );
+    expect(result.status).toBe(status);
+    expect(result.finalPayload).toEqual({ value: 'original' });
   });
 
   it('filters by event and phase', async () => {

@@ -1,7 +1,7 @@
 // Copyright 2025 The MCP Interceptors Authors. All rights reserved.
 import { Server, InMemoryTransport, ProtocolError } from "@modelcontextprotocol/server";
 import { Client } from "@modelcontextprotocol/client";
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { InterceptorClientTransport } from '../../gateway/mcp-interceptor-server-connection-options.js';
 import { InterceptionEvents } from '../../protocol/constants.js';
 import { validationFailure, validationSuccess } from '../../protocol/results.js';
@@ -445,6 +445,65 @@ describe('McpInterceptorGateway', () => {
     await host.close();
     await backend.close();
   });
+
+  it.each(['sink finishes', 'gateway is disposed'] as const)(
+    'returns before a slow sink and closes the per-request client when the %s',
+    async (ending) => {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let recorded = false;
+      const host = await startInterceptorHostTransport([
+        {
+          descriptor: {
+            name: 'slow-sink',
+            type: 'sink',
+            hooks: [{ events: [InterceptionEvents.ToolsCall], phase: 'request' }],
+          },
+          handler: async (params) => {
+            await released;
+            recorded = true;
+            return { type: 'sink', phase: params.phase, recorded: true };
+          },
+        },
+      ]);
+      let closed = false;
+      const close = host.transport.close.bind(host.transport);
+      host.transport.close = async () => {
+        closed = true;
+        await close();
+      };
+      const backend = await connectEchoBackend();
+      const gateway = new McpInterceptorGateway({
+        backendClient: backend.client,
+        interceptorServerConnectionResolver: () => Promise.resolve([{ transport: host.transport }]),
+        events: [InterceptionEvents.ToolsCall],
+        timeoutMs: 5_000,
+      });
+      const proxy = await connectGatewayProxy(gateway);
+
+      // One request only: the in-memory transport cannot be reconnected.
+      await proxy.proxyClient.callTool({ name: 'echo', arguments: { message: 'hi' } });
+      expect(recorded).toBe(false);
+      expect(closed).toBe(false);
+
+      if (ending === 'sink finishes') {
+        release();
+        await vi.waitFor(() => expect(closed).toBe(true));
+        expect(recorded).toBe(true);
+        await gateway.dispose();
+      } else {
+        await gateway.dispose();
+        expect(closed).toBe(true);
+        release();
+      }
+
+      await proxy.close();
+      await host.close();
+      await backend.close();
+    },
+  );
 
   it('rejects resolver with exposeInterceptorProtocol', () => {
     expect(

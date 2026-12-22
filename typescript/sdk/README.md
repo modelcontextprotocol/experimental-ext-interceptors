@@ -117,6 +117,8 @@ const chain = await executeInterceptorChainOnClient(client, {
 
 Chain execution is orchestrated in the SDK (`list` + ordered `invoke`); there is no `interceptor/executeChain` wire method.
 
+Sinks run in the background and are not in `chain.results`. To see how they ended, await `chain.sinkResults`.
+
 ## Quick start — InterceptingMcpClient
 
 ```typescript

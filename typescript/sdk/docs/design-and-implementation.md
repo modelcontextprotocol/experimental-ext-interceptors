@@ -64,6 +64,8 @@ Per SEP-2624 (with terminology clarified for this SDK):
 - **Chain execution** calls **`interceptors/list`** on one or more interceptor hosts, then **`interceptor/invoke`** on the host that registered each interceptor, following the SEP trust-boundary-aware ordering:
   - **Request (sending):** mutations (sequential by ascending `priorityHint`, name tie-break) → validations (parallel) → sinks (fire-and-forget).
   - **Response (receiving):** validations (parallel) → sinks (fire-and-forget) → mutations (sequential).
+  - **Sinks** are not awaited and the chain-aggregate `timeoutMs` does not apply to them. Their outcomes are on `sinkResults`, not `results`.
+  - A failed mutation returns the payload the chain started with. An interceptor that returns a result of the wrong type counts as failed.
 - **`mode`:** `active` vs `audit` (shadow validation / mutation). **`failOpen`:** whether failures allow the message to proceed (per SEP rules).
 - **Overrides (capability vs policy):** each chain entry may carry invoker-declared `InterceptorOverrides` (`failOpen`, `priorityHint`, `mode`, `timeoutMs`, hook narrowing) that take precedence over the interceptor's declared defaults. Override hooks may only narrow declared hooks; widening is rejected with `InterceptorOverrideHookError` per the SEP MUST. Pass overrides per entry to `executeInterceptorChain`, or keyed by interceptor name via `executeInterceptorChainOnClients` / `InterceptorChainRunner` options. A per-entry `timeoutMs` cancels just that invoke and routes through resolved `failOpen`; the chain-aggregate `timeoutMs` on `ExecuteChainRequestParams` cancels the whole chain with status `timeout`.
 

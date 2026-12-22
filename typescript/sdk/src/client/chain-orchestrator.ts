@@ -7,6 +7,7 @@ import { InterceptorOverrideHookError } from '../protocol/errors.js';
 import { resolvePriority } from '../protocol/resolve-priority.js';
 import {
   isMutationResult,
+  isSinkResult,
   isValidationResult,
 } from '../protocol/results.js';
 import type {
@@ -22,6 +23,15 @@ import type {
   InvokeInterceptorRequestParams,
   SinkInterceptorResult,
 } from '../protocol/types.js';
+
+/** Chain result, plus the sinks that are still running when it is returned. */
+export interface InterceptorChainExecution extends InterceptorChainResult {
+  /**
+   * Resolves once every sink has finished. Never rejects: a failed sink reports
+   * `recorded: false`. Sink results are not part of `results`.
+   */
+  sinkResults: Promise<SinkInterceptorResult[]>;
+}
 
 export type InterceptorInvoker = (
   params: InvokeInterceptorRequestParams,
@@ -146,6 +156,11 @@ function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal
   return AbortSignal.any(present);
 }
 
+function unexpectedResultType(entry: ResolvedChainEntry, result: InterceptorResult): Error {
+  const { name, type } = entry.descriptor;
+  return new Error(`Interceptor '${name}' is a ${type} interceptor but returned a '${result.type}' result`);
+}
+
 /** Signal for one invoke: chain signal plus the entry's per-interceptor timeout. */
 function entrySignal(chainCt: AbortSignal | undefined, entry: ResolvedChainEntry): AbortSignal | undefined {
   const perTimeout = entry.timeoutMs != null ? AbortSignal.timeout(entry.timeoutMs) : undefined;
@@ -157,13 +172,14 @@ export async function executeInterceptorChain(
   invoker: InterceptorInvoker,
   chainParams: ExecuteChainRequestParams,
   signal?: AbortSignal,
-): Promise<InterceptorChainResult> {
+): Promise<InterceptorChainExecution> {
   const started = Date.now();
   const results: InterceptorResult[] = [];
   const summary: ChainValidationSummary = { errors: 0, warnings: 0, infos: 0 };
   let currentPayload = chainParams.payload;
   let abortInfo: ChainAbortInfo | undefined;
   let status: InterceptorChainStatus = 'success';
+  let sinkResults: Promise<SinkInterceptorResult[]> = Promise.resolve([]);
 
   const applicable = resolveEntries(interceptors, chainParams);
   const mutations = applicable
@@ -192,7 +208,8 @@ export async function executeInterceptorChain(
         return finish();
       }
 
-      await executeSinks(sinks, invoker, chainParams, currentPayload, results, ct);
+      ct?.throwIfAborted();
+      sinkResults = dispatchSinks(sinks, invoker, chainParams, currentPayload, signal);
     } else {
       const val = await executeValidations(validations, invoker, chainParams, currentPayload, results, summary, ct);
       status = val.status;
@@ -201,7 +218,8 @@ export async function executeInterceptorChain(
         return finish();
       }
 
-      await executeSinks(sinks, invoker, chainParams, currentPayload, results, ct);
+      ct?.throwIfAborted();
+      sinkResults = dispatchSinks(sinks, invoker, chainParams, currentPayload, signal);
 
       const mut = await executeMutations(mutations, invoker, chainParams, currentPayload, results, ct);
       currentPayload = mut.payload;
@@ -220,7 +238,7 @@ export async function executeInterceptorChain(
 
   return finish();
 
-  function finish(): InterceptorChainResult {
+  function finish(): InterceptorChainExecution {
     return {
       status,
       event: chainParams.event,
@@ -230,10 +248,12 @@ export async function executeInterceptorChain(
       validationSummary: summary,
       totalDurationMs: Date.now() - started,
       abortedAt: abortInfo,
+      sinkResults,
     };
   }
 }
 
+/** SEP: mutations are atomic, so a failure returns the payload the chain started with. */
 async function executeMutations(
   mutations: ResolvedChainEntry[],
   invoker: InterceptorInvoker,
@@ -254,12 +274,15 @@ async function executeMutations(
       const result = await invoker(invokeParams, entrySignal(chainCt, entry));
       result.interceptor = descriptor.name;
       result.durationMs = Date.now() - sw;
+      if (isSinkResult(result)) {
+        throw unexpectedResultType(entry, result);
+      }
       results.push(result);
 
       if (!isAudit && isValidationResult(result)) {
         if (!result.valid && result.severity === 'error') {
           return {
-            payload: currentPayload,
+            payload: initialPayload,
             status: 'validation_failed',
             abortInfo: {
               interceptor: descriptor.name,
@@ -284,7 +307,7 @@ async function executeMutations(
         continue;
       }
       return {
-        payload: currentPayload,
+        payload: initialPayload,
         status: 'mutation_failed',
         abortInfo: {
           interceptor: descriptor.name,
@@ -316,6 +339,9 @@ async function executeValidations(
         const result = await invoker(invokeParams, entrySignal(chainCt, entry));
         result.interceptor = entry.descriptor.name;
         result.durationMs = Date.now() - sw;
+        if (!isValidationResult(result)) {
+          throw unexpectedResultType(entry, result);
+        }
         return { entry, result, error: null as Error | null };
       } catch (err) {
         if (isAbortLike(err) && chainCt?.aborted) {
@@ -388,35 +414,38 @@ async function executeValidations(
   return { status: 'success' };
 }
 
-async function executeSinks(
+/**
+ * Starts the sinks without waiting for them. The chain timeout does not apply,
+ * only the caller's signal and each sink's own timeout.
+ */
+function dispatchSinks(
   sinks: ResolvedChainEntry[],
   invoker: InterceptorInvoker,
   chainParams: ExecuteChainRequestParams,
   currentPayload: unknown,
-  results: InterceptorResult[],
-  chainCt?: AbortSignal,
-): Promise<void> {
-  const completed = await Promise.all(
-    sinks.map(async (entry) => {
+  signal?: AbortSignal,
+): Promise<SinkInterceptorResult[]> {
+  return Promise.all(
+    sinks.map(async (entry): Promise<SinkInterceptorResult> => {
       try {
-        chainCt?.throwIfAborted();
-        const invokeParams = createInvokeParams(entry, chainParams, currentPayload);
+        // The caller may change its payload while the sink is still running.
+        const invokeParams = createInvokeParams(entry, chainParams, clonePayload(currentPayload));
         const sw = Date.now();
-        const result = await invoker(invokeParams, entrySignal(chainCt, entry));
+        const result = await invoker(invokeParams, entrySignal(signal, entry));
+        if (!isSinkResult(result)) {
+          throw unexpectedResultType(entry, result);
+        }
         result.interceptor = entry.descriptor.name;
         result.durationMs = Date.now() - sw;
         return result;
       } catch {
-        const fallback: SinkInterceptorResult = {
+        return {
           type: 'sink',
           phase: chainParams.phase,
           interceptor: entry.descriptor.name,
           recorded: false,
         };
-        return fallback;
       }
     }),
   );
-
-  results.push(...completed);
 }
