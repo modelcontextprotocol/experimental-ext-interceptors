@@ -232,7 +232,10 @@ export class McpInterceptorGateway {
     }
   }
 
-  /** Closes connections opened by {@link McpInterceptorGateway.createAsync} and resolver pools. */
+  /**
+   * Waits for running sinks, then closes connections opened by
+   * {@link McpInterceptorGateway.createAsync} and resolver pools.
+   */
   async dispose(): Promise<void> {
     this.disposeNotificationForwarding();
     await this.proxyConfigurator.dispose();

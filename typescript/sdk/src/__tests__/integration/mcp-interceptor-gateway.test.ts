@@ -446,9 +446,9 @@ describe('McpInterceptorGateway', () => {
     await backend.close();
   });
 
-  it.each(['sink finishes', 'gateway is disposed'] as const)(
-    'returns before a slow sink and closes the per-request client when the %s',
-    async (ending) => {
+  it.each([false, true])(
+    'returns before a slow sink and closes the per-request client after it (disposed while running: %s)',
+    async (disposeWhileRunning) => {
       let release!: () => void;
       const released = new Promise<void>((resolve) => {
         release = resolve;
@@ -488,22 +488,74 @@ describe('McpInterceptorGateway', () => {
       expect(recorded).toBe(false);
       expect(closed).toBe(false);
 
-      if (ending === 'sink finishes') {
+      if (disposeWhileRunning) {
+        const disposed = gateway.dispose();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(closed).toBe(false);
+        release();
+        await disposed;
+      } else {
         release();
         await vi.waitFor(() => expect(closed).toBe(true));
-        expect(recorded).toBe(true);
         await gateway.dispose();
-      } else {
-        await gateway.dispose();
-        expect(closed).toBe(true);
-        release();
       }
+      expect(recorded).toBe(true);
+      expect(closed).toBe(true);
 
       await proxy.close();
       await host.close();
       await backend.close();
     },
   );
+
+  it('closes the per-request client of a request that outlives dispose', async () => {
+    const host = await startInterceptorHostTransport([
+      {
+        descriptor: {
+          name: 'hung-sink',
+          type: 'sink',
+          hooks: [{ events: [InterceptionEvents.ToolsCall], phase: 'request' }],
+        },
+        handler: () => new Promise(() => {}),
+      },
+    ]);
+    let closed = false;
+    const close = host.transport.close.bind(host.transport);
+    host.transport.close = async () => {
+      closed = true;
+      await close();
+    };
+    const backend = await connectEchoBackend();
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    let backendCalled = false;
+    const request = backend.client.request.bind(backend.client) as (...args: unknown[]) => Promise<unknown>;
+    const slow = async (...args: unknown[]) => {
+      backendCalled = true;
+      await answered;
+      return request(...args);
+    };
+    vi.spyOn(backend.client, 'request').mockImplementation(slow as never);
+    const gateway = new McpInterceptorGateway({
+      backendClient: backend.client,
+      interceptorServerConnectionResolver: () => Promise.resolve([{ transport: host.transport }]),
+      events: [InterceptionEvents.ToolsCall],
+    });
+    const proxy = await connectGatewayProxy(gateway);
+
+    const call = proxy.proxyClient.callTool({ name: 'echo', arguments: { message: 'hi' } });
+    await vi.waitFor(() => expect(backendCalled).toBe(true));
+    await gateway.dispose();
+    answer();
+    await call;
+    expect(closed).toBe(true);
+
+    await proxy.close();
+    await host.close();
+    await backend.close();
+  });
 
   it('rejects resolver with exposeInterceptorProtocol', () => {
     expect(

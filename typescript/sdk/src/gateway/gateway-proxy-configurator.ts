@@ -55,8 +55,9 @@ export class GatewayProxyConfigurator {
   private readonly timeoutMs?: number;
   private readonly defaultContext?: InvokeInterceptorContext;
   private readonly serverInfo?: Implementation;
-  /** Per-request clients kept open for sinks that outlive their request. */
-  private readonly draining = new Set<GatewayResolvedInterceptorClients>();
+  /** Requests that have finished but still have sinks running. */
+  private readonly draining = new Set<Promise<void>>();
+  private disposed = false;
 
   constructor(options: GatewayProxyConfiguratorOptions) {
     this.backend = options.backendClient;
@@ -129,9 +130,10 @@ export class GatewayProxyConfigurator {
         forward,
       });
     } finally {
-      if (chainRunner.hasRunningSinks) {
-        this.draining.add(resolved);
-        void chainRunner.sinksSettled().then(() => this.disposeResolved(resolved));
+      if (chainRunner.hasRunningSinks && !this.disposed) {
+        const drained = chainRunner.sinksSettled().then(() => this.disposeResolved(resolved));
+        this.draining.add(drained);
+        void drained.finally(() => this.draining.delete(drained));
       } else {
         await this.disposeResolved(resolved);
       }
@@ -139,7 +141,6 @@ export class GatewayProxyConfigurator {
   }
 
   private async disposeResolved(resolved: GatewayResolvedInterceptorClients): Promise<void> {
-    this.draining.delete(resolved);
     try {
       await resolved.dispose();
     } catch {
@@ -147,9 +148,13 @@ export class GatewayProxyConfigurator {
     }
   }
 
-  /** Closes per-request clients that are still waiting for sinks. */
+  /**
+   * Waits for the running sinks of finished requests. A request still in flight
+   * closes its clients as soon as it finishes.
+   */
   async dispose(): Promise<void> {
-    await Promise.all([...this.draining].map((resolved) => this.disposeResolved(resolved)));
+    this.disposed = true;
+    await Promise.all(this.draining);
   }
 
   private configureTools(server: Server): void {
