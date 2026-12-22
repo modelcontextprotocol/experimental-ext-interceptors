@@ -51,7 +51,7 @@ async with Client(server_or_url) as client:
 
 ## Chain execution
 
-`Chain` is a helper of this SDK. The SEP defines how an invoker orders and applies interceptors, not a chain type. `Chain` discovers interceptors across one or more servers, sorts mutators by priority, and runs them with the SEP's execution model (sending: mutate sequentially, then validate in parallel; receiving: validate, then mutate). Only `severity: "error"` blocks, audit-mode interceptors never block, and mutations are atomic (all-or-none).
+`Chain` is a helper of this SDK. The SEP defines how an invoker orders and applies interceptors, not a chain type. `Chain` discovers interceptors across one or more servers, sorts mutators by priority, and runs them with the SEP's execution model (sending: mutate sequentially, then validate in parallel; receiving: validate, then mutate). Only `severity: "error"` blocks, a result from an audit-mode interceptor never blocks, and mutations are atomic (all-or-none). A chain timeout stops the chain even if only audit-mode interceptors are still running.
 
 ```python
 from mcp_ext_interceptors import Chain, ChainExecutionParams, InterceptorOverrides
@@ -71,13 +71,13 @@ if outcome.status == "success":
 
 `direction` is required and says which side of the trust boundary the caller is on. A client about to send a request passes `"sending"`; the server receiving it passes `"receiving"`. Forward `outcome.final_payload`, not the payload you passed in.
 
-Interceptor names must be unique within a chain. Naming an interceptor the chain does not have in `interceptors=[...]` raises `ValueError`.
+Interceptor names must be unique within a chain. An unknown name in `interceptors`, `config` or `overrides` raises `ValueError`.
 
 Sinks are not supported yet. The chain logs a warning and skips them.
 
 ## Capability advertisement
 
-Servers advertise `capabilities.extensions["io.modelcontextprotocol/interceptors"] = {"supportedEvents": [...]}` (SEP-2133 extensions format). On legacy-handshake connections (2025-11-25 and older), `mcp` before 2.4.0 drops the advertisement, although `interceptors/list` and `interceptor/invoke` keep working. Treat an absent capability as "unknown" and probe `interceptors/list`. `read_interceptors_capability(client.server_capabilities)` returns `None` in that case.
+Servers advertise `capabilities.extensions["io.modelcontextprotocol/interceptors"] = {"supportedEvents": [...]}` (SEP-2133 extensions format). On legacy-handshake connections (2025-11-25 and older), a server on `mcp` before 2.4.0 drops the advertisement, although `interceptors/list` and `interceptor/invoke` keep working. Treat an absent capability as "unknown" and probe `interceptors/list`. `read_interceptors_capability(client.server_capabilities)` returns `None` in that case.
 
 ## Examples
 

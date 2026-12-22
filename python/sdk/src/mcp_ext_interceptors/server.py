@@ -12,8 +12,8 @@ Register every interceptor *before* constructing the `MCPServer`: the server
 snapshots the capability settings at construction time. Interceptors added
 later are still served by list/invoke but will not appear in `supportedEvents`.
 
-On legacy-handshake connections (protocol 2025-11-25 and older), `mcp` before
-2.4.0 drops the capability advertisement even though both methods keep working.
+On legacy-handshake connections (protocol 2025-11-25 and older), a server on
+`mcp` before 2.4.0 drops the capability advertisement even though both methods keep working.
 Clients should treat an absent capability as "unknown" and probe
 `interceptors/list`.
 
@@ -259,7 +259,15 @@ class Interceptors(Extension):
             raise _execution_failed(params.name, f"handler returned {type(result).__name__}, not {expected.__name__}")
 
         duration_ms = round((time.monotonic() - start) * 1000)
-        return result.model_copy(update={"interceptor": params.name, "phase": params.phase, "duration_ms": duration_ms})
+        stamped = result.model_copy(
+            update={"interceptor": params.name, "phase": params.phase, "duration_ms": duration_ms}
+        )
+        try:
+            stamped.model_dump_json(by_alias=True)
+        except Exception as exc:
+            logger.error("interceptor %r returned a result that is not JSON", params.name, exc_info=exc)
+            raise _execution_failed(params.name, "handler returned a result that is not JSON") from None
+        return stamped
 
 
 def _execution_failed(name: str, reason: str) -> MCPError:

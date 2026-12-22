@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, ClassVar, Final, Literal
 
 import mcp.types as mcp_types
-from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, SerializationInfo, SerializerFunctionWrapHandler, model_serializer
 from pydantic.alias_generators import to_camel
 
 # JSON-RPC methods defined by the SEP. Note: list is plural, invoke is singular.
@@ -55,7 +55,7 @@ Mode = Literal["active", "audit"]
 Severity = Literal["info", "warn", "error"]
 
 # Peers may send either number form; this SDK sends whole milliseconds.
-TimeoutMs = Annotated[int | float, Field(gt=0)]
+TimeoutMs = Annotated[int, Field(gt=0)] | Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class InterceptorModel(BaseModel):
@@ -73,9 +73,13 @@ class _KeepNull(BaseModel):
     _nullable: ClassVar[str]
 
     @model_serializer(mode="wrap")
-    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data: dict[str, Any] = handler(self)
-        data.setdefault(self._nullable, None)
+    def _serialize(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):  # type: ignore[no-untyped-def]
+        # No return annotation: pydantic would use it as the JSON schema.
+        data = handler(self)
+        name = self._nullable
+        wanted = name not in (info.exclude or ()) and (info.include is None or name in info.include)
+        if info.exclude_none and wanted and getattr(self, name) is None:
+            data[name] = None
         return data
 
 

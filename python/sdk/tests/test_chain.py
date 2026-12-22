@@ -460,8 +460,16 @@ async def test_chain_timeout_enforced_when_the_event_loop_is_blocked() -> None:
 def test_timeouts_must_be_positive() -> None:
     with pytest.raises(ValueError, match="greater than zero"):
         ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload={}, timeout_ms=0)
-    with pytest.raises(ValidationError):
-        InterceptorOverrides(timeout_ms=-1)
+    for value in (-1, float("inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            InterceptorOverrides(timeout_ms=value)
+        with pytest.raises(ValueError, match="greater than zero"):
+            ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload={}, timeout_ms=value)
+
+
+def test_unknown_direction_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown direction 'recieving'"):
+        ChainExecutionParams(event="tools/call", phase="request", payload={}, direction="recieving")  # type: ignore[arg-type]
 
 
 async def test_chain_timeout_not_blamed_on_fail_open_mutator() -> None:
@@ -558,7 +566,41 @@ async def test_invoker_gives_up_on_a_server_that_ignores_the_timeout(monkeypatch
     )
     assert result.status == "validation_failed"
     assert result.aborted_at is not None
-    assert result.aborted_at.reason == "validator failed: no response within 20ms"
+    assert result.aborted_at.reason == "validator failed: no response to an invoke with timeoutMs 20"
+
+
+async def test_late_response_rejected_when_the_event_loop_was_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def late(*args: Any, **kwargs: Any) -> AnyInvokeResult:
+        time.sleep(0.1)
+        return ValidationResult(valid=True)
+
+    monkeypatch.setattr("mcp_ext_interceptors.chain.invoke_interceptor", late)
+    monkeypatch.setattr("mcp_ext_interceptors.chain._TIMEOUT_GRACE_S", 0.02)
+    chain = Chain()
+    info = InterceptorInfo(name="late", type="validation", hooks=[Hook(events=["*"], phase="request")])
+    chain.add_entry(
+        ChainEntry(interceptor=info, target=None, overrides=InterceptorOverrides(timeout_ms=20))  # type: ignore[arg-type]
+    )
+    result = await chain.execute(
+        ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+    )
+    assert result.status == "validation_failed"
+
+
+@pytest.mark.parametrize("returned", [None, {"valid": True}])
+@pytest.mark.parametrize("fail_open", [True, False])
+@pytest.mark.parametrize("type_", ["validation", "mutation"])
+async def test_execution_handler_returning_no_result_model(type_: str, fail_open: bool, returned: Any) -> None:
+    async def odd(entry: ChainEntry, params: InvokeInterceptorParams, send: Any) -> AnyInvokeResult:
+        return returned  # type: ignore[no-any-return]
+
+    chain = Chain(execution_handler=odd)
+    info = InterceptorInfo(name="x", type=type_, fail_open=fail_open, hooks=[Hook(events=["*"], phase="request")])
+    chain.add_entry(ChainEntry(interceptor=info, target=None))  # type: ignore[arg-type]
+    result = await chain.execute(
+        ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+    )
+    assert result.status == ("success" if fail_open else f"{type_}_failed")
 
 
 async def test_modified_without_payload_is_a_mutation_failure() -> None:
@@ -572,6 +614,8 @@ async def test_modified_without_payload_is_a_mutation_failure() -> None:
         ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload="original")
     )
     assert result.status == "mutation_failed"
+    assert result.aborted_at is not None
+    assert result.aborted_at.reason == "mutator failed: invalid mutation result: payload: Field required"
 
 
 @pytest.mark.parametrize(("fail_open", "level"), [(True, logging.WARNING), (False, logging.ERROR)])
@@ -652,6 +696,19 @@ class TestNames:
         params.interceptors = ["log"]
         with pytest.raises(ValueError, match="unsupported type 'sink'"):
             await chain.execute(params)
+
+    async def test_unknown_name_in_overrides_or_config_raises(self) -> None:
+        async with Client(self.build("policy")) as client:
+            chain = Chain()
+            with pytest.raises(ValueError, match="does not have: polcy"):
+                await chain.add_server(client, overrides={"polcy": InterceptorOverrides(mode="active")})
+            assert chain.entries == []
+            await chain.add_server(client)
+            params = ChainExecutionParams(
+                event="tools/call", phase="request", direction="receiving", payload={}, config={"polcy": {}}
+            )
+            with pytest.raises(ValueError, match="not in the chain: polcy"):
+                await chain.execute(params)
 
     async def test_selecting_an_unknown_name_raises(self) -> None:
         async with Client(self.build("policy")) as client:

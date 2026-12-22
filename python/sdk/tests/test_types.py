@@ -88,6 +88,16 @@ class TestWireSerialization:
         suggestion = ValidationSuggestion(path="a", value=None)
         assert suggestion.model_dump(by_alias=True, mode="json", exclude_none=True) == {"path": "a", "value": None}
 
+    def test_null_fields_respect_include_and_exclude(self) -> None:
+        mutation = MutationResult(modified=True, payload={"a": 1})
+        assert "payload" not in mutation.model_dump(exclude={"payload"}, exclude_none=True)
+        assert "payload" not in mutation.model_dump(exclude={"payload"})
+        empty = MutationResult(modified=True, payload=None)
+        assert empty.model_dump(include={"modified"}, exclude_none=True) == {"modified": True}
+
+    def test_serialization_schema_lists_the_fields(self) -> None:
+        assert "payload" in MutationResult.model_json_schema(mode="serialization")["properties"]
+
     def test_forgotten_payload_and_value_rejected(self) -> None:
         with pytest.raises(ValidationError):
             MutationResult(modified=True)  # type: ignore[call-arg]
@@ -262,6 +272,14 @@ class TestAuthorApi:
 
         Validator(info=self._info("validation"), handler=Check())
         Validator(info=self._info("validation"), handler=functools.partial(self._ok))
+
+        @functools.wraps(self._ok)
+        def wrapped(inv: Invocation):  # type: ignore[no-untyped-def]
+            return self._ok(inv)
+
+        Validator(info=self._info("validation"), handler=wrapped)
+        with pytest.raises(ValueError, match="must be an async function"):
+            Validator(info=self._info("validation"), handler=Check)  # type: ignore[arg-type]
 
     def test_build_hooks_single(self) -> None:
         assert build_hooks(events=["tools/call"], phase="request", hooks=None) == [

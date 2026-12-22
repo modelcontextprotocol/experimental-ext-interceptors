@@ -19,12 +19,14 @@ touching the server-declared descriptor.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import anyio
+from pydantic import ValidationError
 
 from mcp_ext_interceptors.client import InvokerTarget, invoke_interceptor, list_interceptors
 from mcp_ext_interceptors.types import (
@@ -120,14 +122,16 @@ class ChainExecutionParams:
     "receiving".
     """
     interceptors: list[str] | None = None
-    """Names to run. A name the chain does not have, or cannot run, raises `ValueError`."""
+    """Names to run. A name that is not in the chain, or has an unsupported type, raises `ValueError`."""
     config: dict[str, dict[str, Any]] | None = None
     timeout_ms: float | None = None
     context: InvocationContext | None = None
 
     def __post_init__(self) -> None:
-        if self.timeout_ms is not None and self.timeout_ms <= 0:
-            raise ValueError("timeout_ms must be greater than zero")
+        if self.direction not in get_args(Direction):
+            raise ValueError(f"unknown direction {self.direction!r}")
+        if self.timeout_ms is not None and not (self.timeout_ms > 0 and math.isfinite(self.timeout_ms)):
+            raise ValueError("timeout_ms must be finite and greater than zero")
 
 
 class ValidationSummary(InterceptorModel):
@@ -196,6 +200,9 @@ class Chain:
         Adds all of them or, if one is rejected, none.
         """
         listed = await list_interceptors(target)
+        missing = set(overrides or {}) - {info.name for info in listed.interceptors}
+        if missing:
+            raise ValueError(f"overrides for interceptors the server does not have: {', '.join(sorted(missing))}")
         added = [
             ChainEntry(
                 interceptor=info,
@@ -226,10 +233,10 @@ class Chain:
 
     async def execute(self, params: ChainExecutionParams) -> ChainExecutionResult:
         """Execute the chain for one event/phase, enforcing the SEP execution model."""
+        missing = {*(params.interceptors or []), *(params.config or {})} - {e.interceptor.name for e in self.entries}
+        if missing:
+            raise ValueError(f"interceptors not in the chain: {', '.join(sorted(missing))}")
         if params.interceptors is not None:
-            missing = set(params.interceptors) - {entry.interceptor.name for entry in self.entries}
-            if missing:
-                raise ValueError(f"interceptors not in the chain: {', '.join(sorted(missing))}")
             for entry in self.entries:
                 info = entry.interceptor
                 if info.name in params.interceptors and info.type not in (TYPE_VALIDATION, TYPE_MUTATION):
@@ -409,9 +416,12 @@ class Chain:
         if timeout_s is None:
             return await call()
         # The server enforces timeoutMs too; this guards against servers that don't.
-        with anyio.move_on_after(timeout_s + _TIMEOUT_GRACE_S):
-            return await call()
-        raise TimeoutError(f"no response within {invoke_params.timeout_ms}ms")
+        response: AnyInvokeResult | None = None
+        with anyio.move_on_after(timeout_s + _TIMEOUT_GRACE_S) as scope:
+            response = await call()
+        if response is None or anyio.current_time() >= scope.deadline:
+            raise TimeoutError(f"no response to an invoke with timeoutMs {invoke_params.timeout_ms}")
+        return response
 
     @staticmethod
     def _abort(
@@ -447,10 +457,13 @@ def _blocking_reason(validation: ValidationResult) -> str:
     return next((message.message for message in errors or messages), "validation failed")
 
 
-def _describe_failure(outcome: AnyInvokeResult | Exception, expected: str) -> str:
+def _describe_failure(outcome: object, expected: str) -> str:
+    if isinstance(outcome, ValidationError):
+        problems = [f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in outcome.errors()]
+        return f"invalid {expected} result: {'; '.join(problems)}"
     if isinstance(outcome, Exception):
         return str(outcome) or type(outcome).__name__
-    return f"expected a {expected} result, got {outcome.type!r}"
+    return f"expected a {expected} result, got {getattr(outcome, 'type', type(outcome).__name__)!r}"
 
 
 def _log_tolerated(entry: ChainEntry, failure: str) -> None:

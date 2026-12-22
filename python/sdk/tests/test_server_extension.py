@@ -210,6 +210,25 @@ class TestInvoke:
         assert exc_info.value.error.data["interceptor"] == "odd"
         assert type(returned).__name__ in exc_info.value.error.data["reason"]
 
+    async def test_result_that_is_not_json(self) -> None:
+        class Secret:
+            pass
+
+        ext = Interceptors()
+
+        @ext.mutator("odd", events=["tools/call"], phase="request")
+        async def odd(inv: Invocation) -> MutationResult:
+            return MutationResult(modified=True, payload=Secret())
+
+        async with Client(MCPServer("s", extensions=[ext])) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await invoke_interceptor(client, name="odd", event="tools/call", phase="request", payload={})
+        assert exc_info.value.code == INTERCEPTOR_MUTATION_FAILED
+        assert exc_info.value.error.data == {
+            "interceptor": "odd",
+            "reason": "handler returned a result that is not JSON",
+        }
+
     async def test_null_payload_round_trip(self) -> None:
         ext = Interceptors()
         seen: list[Any] = []

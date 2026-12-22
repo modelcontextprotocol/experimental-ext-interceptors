@@ -54,7 +54,10 @@ def _require_async(name: str, handler: Any) -> None:
     fn = handler
     while isinstance(fn, functools.partial):
         fn = fn.func
-    if not (inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))):
+    fn = inspect.unwrap(fn)  # a plain functools.wraps wrapper around an async function is fine
+    if inspect.isclass(fn) or not (
+        inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+    ):
         raise ValueError(f"handler for interceptor {name!r} must be an async function")
 
 

@@ -93,8 +93,8 @@ async def invoke_interceptor(
 def read_interceptors_capability(capabilities: Any) -> InterceptorsCapability | None:
     """Read the interceptors capability from negotiated `ServerCapabilities`.
 
-    Returns None when absent. None means "unknown", not "unsupported": `mcp`
-    before 2.4.0 does not carry `capabilities.extensions` on legacy-handshake
+    Returns None when absent. None means "unknown", not "unsupported": a
+    server on `mcp` before 2.4.0 does not send `capabilities.extensions` on legacy-handshake
     connections (2025-11-25 and older). Probe `interceptors/list` to find out.
     """
     extensions = getattr(capabilities, "extensions", None)
