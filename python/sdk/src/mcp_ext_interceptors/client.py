@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 import mcp.types as mcp_types
@@ -67,7 +68,10 @@ async def invoke_interceptor(
     timeout_ms: float | None = None,
     context: InvocationContext | None = None,
 ) -> AnyInvokeResult:
-    """Call `interceptor/invoke` and parse the flat result body."""
+    """Call `interceptor/invoke` and parse the flat result body.
+
+    `timeout_ms` is rounded up to a whole number: some SDKs only accept integers.
+    """
     request = _InvokeInterceptorRequest(
         params=InvokeInterceptorParams(
             name=name,
@@ -75,21 +79,23 @@ async def invoke_interceptor(
             phase=phase,
             payload=payload,
             config=config,
-            timeout_ms=timeout_ms,
+            timeout_ms=None if timeout_ms is None else math.ceil(timeout_ms),
             context=context,
         )
     )
     raw = await _session(target).send_request(request, _RAW_RESULT)
-    return parse_invoke_result(raw)
+    result = parse_invoke_result(raw)
+    return result.model_copy(
+        update={"interceptor": result.interceptor or name, "phase": result.phase or phase},
+    )
 
 
 def read_interceptors_capability(capabilities: Any) -> InterceptorsCapability | None:
     """Read the interceptors capability from negotiated `ServerCapabilities`.
 
-    Returns None when absent. Note: on legacy-handshake connections
-    (2025-11-25 and older) `capabilities.extensions` does not exist on the
-    wire, so None means "unknown", not "unsupported" — probe
-    `interceptors/list` to find out.
+    Returns None when absent. None means "unknown", not "unsupported": `mcp`
+    before 2.4.0 does not carry `capabilities.extensions` on legacy-handshake
+    connections (2025-11-25 and older). Probe `interceptors/list` to find out.
     """
     extensions = getattr(capabilities, "extensions", None)
     if not extensions:

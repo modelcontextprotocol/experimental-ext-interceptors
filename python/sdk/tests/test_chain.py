@@ -4,12 +4,15 @@
 
 """Tests for the chain orchestrator's execution model."""
 
+import logging
+import time
 from typing import Any
 
 import anyio
 import pytest
 from mcp.client.client import Client
 from mcp.server import MCPServer
+from pydantic import ValidationError
 
 from mcp_ext_interceptors.chain import (
     Chain,
@@ -29,6 +32,7 @@ from mcp_ext_interceptors.types import (
     PhasePriority,
     ValidationMessage,
     ValidationResult,
+    parse_invoke_result,
 )
 
 pytestmark = pytest.mark.anyio
@@ -70,7 +74,9 @@ async def test_mutator_priority_and_tiebreak_across_servers() -> None:
             chain = Chain()
             await chain.add_server(client_a)
             await chain.add_server(client_b)
-            result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload=[]))
+            result = await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload=[])
+            )
 
     assert result.status == "success"
     assert order == ["early", "alpha", "bravo", "late"]
@@ -100,10 +106,12 @@ async def test_phase_specific_priority() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client)
-        await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload=[]))
+        await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload=[])
+        )
         request_order = list(order)
         order.clear()
-        await chain.execute(ChainExecutionParams(event="tools/call", phase="response", payload=[]))
+        await chain.execute(ChainExecutionParams(event="tools/call", phase="response", direction="sending", payload=[]))
         response_order = list(order)
 
     assert request_order == ["flipper", "middle"]
@@ -111,7 +119,7 @@ async def test_phase_specific_priority() -> None:
 
 
 async def test_trust_boundary_ordering() -> None:
-    """Receiving (request): validators before mutators. Sending (response): mutators first."""
+    """Receiving: validators before mutators. Sending: mutators first. The phase does not matter."""
     order: list[str] = []
     ext = Interceptors()
 
@@ -131,16 +139,21 @@ async def test_trust_boundary_ordering() -> None:
         chain = Chain()
         await chain.add_server(client)
 
-        await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
-        assert order == ["val", "mut"], "request phase defaults to receiving: validate then mutate"
+        await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+        )
+        assert order == ["val", "mut"], "receiving: validate then mutate"
 
         order.clear()
-        await chain.execute(ChainExecutionParams(event="tools/call", phase="response", payload={}))
-        assert order == ["mut", "val"], "response phase defaults to sending: mutate then validate"
+        await chain.execute(ChainExecutionParams(event="tools/call", phase="response", direction="sending", payload={}))
+        assert order == ["mut", "val"], "sending: mutate then validate"
 
         order.clear()
         await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}, direction="sending"))
-        assert order == ["mut", "val"], "explicit direction overrides the phase-derived default"
+        assert order == ["mut", "val"], "sending a request: mutate then validate"
+
+    with pytest.raises(TypeError, match="direction"):
+        ChainExecutionParams(event="tools/call", phase="request", payload={})  # type: ignore[call-arg]
 
 
 async def test_validators_run_in_parallel() -> None:
@@ -166,15 +179,16 @@ async def test_validators_run_in_parallel() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client)
-        result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+        )
 
     assert result.status == "success"
     assert len(result.results) == 2
 
 
 class TestBlocking:
-    @staticmethod
-    def build(severity: str | None, *, mode: str = "active") -> Interceptors:
+    def build(self, severity: str | None, *, mode: str = "active") -> Interceptors:
         ext = Interceptors()
 
         @ext.validator("judge", events=["tools/call"], phase="request", mode=mode)  # type: ignore[arg-type]
@@ -185,8 +199,11 @@ class TestBlocking:
                 messages=[ValidationMessage(message="nope", severity=severity or "error")],  # type: ignore[arg-type]
             )
 
+        self.mutator_calls = 0
+
         @ext.mutator("after", events=["tools/call"], phase="request")
         async def after(inv: Invocation) -> MutationResult:
+            self.mutator_calls += 1
             return MutationResult(modified=True, payload="mutated")
 
         return ext
@@ -195,7 +212,9 @@ class TestBlocking:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client)
-            return await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload="original"))
+            return await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload="original")
+            )
 
     async def test_error_blocks(self) -> None:
         result = await self.run(self.build("error"))
@@ -203,7 +222,8 @@ class TestBlocking:
         assert result.aborted_at is not None
         assert result.aborted_at.interceptor == "judge"
         assert result.aborted_at.reason == "nope"
-        assert result.final_payload is None, "mutators must not run after a blocking validation"
+        assert result.final_payload is None
+        assert self.mutator_calls == 0, "mutators must not run after a blocking validation"
         assert result.validation_summary.errors == 1
 
     @pytest.mark.parametrize("severity", ["warn", "info"])
@@ -222,8 +242,48 @@ class TestBlocking:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client)
-            result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
+            result = await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+            )
         assert result.status == "validation_failed"
+
+    @pytest.mark.parametrize(
+        ("valid", "severity", "messages", "blocks", "counts", "reason"),
+        [
+            (False, "error", [], True, (1, 0, 0), "validation failed"),
+            (False, None, [("info", "fyi"), ("error", "bad")], True, (1, 0, 1), "bad"),
+            (False, "warn", [("error", "bad")], True, (1, 1, 0), "bad"),
+            (False, "error", [("warn", "hmm")], True, (1, 1, 0), "hmm"),
+            (True, "error", [], True, (1, 0, 0), "validation failed"),
+            (False, "warn", [("info", "fyi")], False, (0, 1, 1), None),
+            (True, None, [("warn", "hmm")], False, (0, 1, 0), None),
+            (True, None, [], False, (0, 0, 0), None),
+        ],
+    )
+    async def test_verdict_summary_and_reason_agree(
+        self,
+        valid: bool,
+        severity: Any,
+        messages: list[tuple[Any, str]],
+        blocks: bool,
+        counts: tuple[int, int, int],
+        reason: str | None,
+    ) -> None:
+        ext = Interceptors()
+
+        @ext.validator("judge", events=["tools/call"], phase="request")
+        async def judge(inv: Invocation) -> ValidationResult:
+            return ValidationResult(
+                valid=valid,
+                severity=severity,
+                messages=[ValidationMessage(severity=level, message=text) for level, text in messages],
+            )
+
+        result = await self.run(ext)
+        assert result.status == ("validation_failed" if blocks else "success")
+        summary = result.validation_summary
+        assert (summary.errors, summary.warnings, summary.infos) == counts
+        assert (result.aborted_at.reason if result.aborted_at else None) == reason
 
     async def test_audit_validator_never_blocks(self) -> None:
         result = await self.run(self.build("error", mode="audit"))
@@ -243,7 +303,9 @@ async def test_audit_mutator_is_shadow() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client)
-        result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload="original"))
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload="original")
+        )
 
     assert result.status == "success"
     assert result.final_payload == "original", "audit mutations are computed but never applied"
@@ -265,7 +327,9 @@ class TestFailOpen:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client, **kwargs)
-            return await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
+            return await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+            )
 
     async def test_fail_closed_blocks(self) -> None:
         result = await self.run(self.build(fail_open=False))
@@ -299,7 +363,9 @@ async def test_mutation_atomicity() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client)
-        result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload="original"))
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload="original")
+        )
 
     assert result.status == "mutation_failed"
     assert result.aborted_at is not None and result.aborted_at.interceptor == "second"
@@ -316,7 +382,9 @@ async def test_unmodified_mutator_keeps_payload() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client)
-        result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload="original"))
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload="original")
+        )
 
     assert result.status == "success"
     assert result.final_payload == "original"
@@ -334,7 +402,7 @@ async def test_chain_timeout() -> None:
         chain = Chain()
         await chain.add_server(client)
         result = await chain.execute(
-            ChainExecutionParams(event="tools/call", phase="request", payload={}, timeout_ms=200)
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={}, timeout_ms=200)
         )
 
     assert result.status == "timeout"
@@ -342,6 +410,58 @@ async def test_chain_timeout() -> None:
     assert result.aborted_at.type == "timeout"
     assert result.aborted_at.interceptor == "slow"
     assert result.final_payload is None
+
+
+async def test_chain_timeout_keeps_completed_verdicts() -> None:
+    ext = Interceptors()
+
+    @ext.validator("fast", events=["tools/call"], phase="request")
+    async def fast(inv: Invocation) -> ValidationResult:
+        return ValidationResult(valid=True, severity="warn")
+
+    @ext.validator("slow", events=["tools/call"], phase="request")
+    async def slow(inv: Invocation) -> ValidationResult:
+        await anyio.sleep(5)
+        return ValidationResult(valid=True)
+
+    async with Client(MCPServer("s", extensions=[ext])) as client:
+        chain = Chain()
+        await chain.add_server(client)
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={}, timeout_ms=200)
+        )
+
+    assert result.status == "timeout"
+    assert [r.interceptor for r in result.results] == ["fast"]
+    assert result.validation_summary.warnings == 1
+    assert result.aborted_at is not None and result.aborted_at.interceptor == "slow"
+
+
+async def test_chain_timeout_enforced_when_the_event_loop_is_blocked() -> None:
+    ext = Interceptors()
+
+    @ext.validator("blocker", events=["tools/call"], phase="request")
+    async def blocker(inv: Invocation) -> ValidationResult:
+        return ValidationResult(valid=True)
+
+    async def blocking(entry: ChainEntry, params: InvokeInterceptorParams, send: Any) -> AnyInvokeResult:
+        time.sleep(0.05)
+        return ValidationResult(valid=True)
+
+    async with Client(MCPServer("s", extensions=[ext])) as client:
+        chain = Chain(execution_handler=blocking)
+        await chain.add_server(client)
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={}, timeout_ms=5)
+        )
+    assert result.status == "timeout"
+
+
+def test_timeouts_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="greater than zero"):
+        ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload={}, timeout_ms=0)
+    with pytest.raises(ValidationError):
+        InterceptorOverrides(timeout_ms=-1)
 
 
 async def test_chain_timeout_not_blamed_on_fail_open_mutator() -> None:
@@ -370,7 +490,8 @@ async def test_chain_timeout_not_blamed_on_fail_open_mutator() -> None:
     assert result.status == "timeout"
     assert result.aborted_at is not None
     assert result.aborted_at.type == "timeout"
-    assert result.aborted_at.interceptor == ""
+    assert result.aborted_at.interceptor == "slow"
+    assert "boom" not in result.aborted_at.reason
 
 
 async def test_chain_timeout_enforced_when_cancellation_swallowed() -> None:
@@ -393,7 +514,7 @@ async def test_chain_timeout_enforced_when_cancellation_swallowed() -> None:
         chain = Chain(execution_handler=swallowing)
         await chain.add_server(client)
         result = await chain.execute(
-            ChainExecutionParams(event="tools/call", phase="request", payload={}, timeout_ms=200)
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={}, timeout_ms=200)
         )
 
     assert result.status == "timeout"
@@ -412,10 +533,140 @@ async def test_per_entry_timeout_override() -> None:
     async with Client(MCPServer("s", extensions=[ext])) as client:
         chain = Chain()
         await chain.add_server(client, overrides={"slow": InterceptorOverrides(timeout_ms=100)})
-        result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+        )
 
     assert result.status == "validation_failed"
     assert result.aborted_at is not None and result.aborted_at.interceptor == "slow"
+    assert "Interceptor execution timeout" in result.aborted_at.reason, "the server's own error is reported"
+
+
+async def test_invoker_gives_up_on_a_server_that_ignores_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def hang(*args: Any, **kwargs: Any) -> Any:
+        await anyio.sleep(5)
+
+    monkeypatch.setattr("mcp_ext_interceptors.chain.invoke_interceptor", hang)
+    monkeypatch.setattr("mcp_ext_interceptors.chain._TIMEOUT_GRACE_S", 0.02)
+    chain = Chain()
+    info = InterceptorInfo(name="hung", type="validation", hooks=[Hook(events=["*"], phase="request")])
+    chain.add_entry(
+        ChainEntry(interceptor=info, target=None, overrides=InterceptorOverrides(timeout_ms=20))  # type: ignore[arg-type]
+    )
+    result = await chain.execute(
+        ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+    )
+    assert result.status == "validation_failed"
+    assert result.aborted_at is not None
+    assert result.aborted_at.reason == "validator failed: no response within 20ms"
+
+
+async def test_modified_without_payload_is_a_mutation_failure() -> None:
+    async def send_raw(entry: ChainEntry, params: InvokeInterceptorParams, send: Any) -> AnyInvokeResult:
+        return parse_invoke_result({"type": "mutation", "interceptor": "m", "phase": "request", "modified": True})
+
+    chain = Chain(execution_handler=send_raw)
+    info = InterceptorInfo(name="m", type="mutation", hooks=[Hook(events=["*"], phase="request")])
+    chain.add_entry(ChainEntry(interceptor=info, target=None))  # type: ignore[arg-type]
+    result = await chain.execute(
+        ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload="original")
+    )
+    assert result.status == "mutation_failed"
+
+
+@pytest.mark.parametrize(("fail_open", "level"), [(True, logging.WARNING), (False, logging.ERROR)])
+async def test_fail_open_sets_the_log_level_of_audit_failures(
+    fail_open: bool, level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    ext = Interceptors()
+
+    @ext.validator("crasher", events=["tools/call"], phase="request", mode="audit", fail_open=fail_open)
+    async def crasher(inv: Invocation) -> ValidationResult:
+        raise RuntimeError("boom")
+
+    async with Client(MCPServer("s", extensions=[ext])) as client:
+        chain = Chain()
+        await chain.add_server(client)
+        result = await chain.execute(
+            ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+        )
+    assert result.status == "success"
+    assert [r.levelno for r in caplog.records if r.name == "mcp_ext_interceptors.chain"] == [level]
+
+
+async def test_unknown_mode_from_a_server_still_enforces() -> None:
+    async def reject(entry: ChainEntry, params: InvokeInterceptorParams, send: Any) -> AnyInvokeResult:
+        return ValidationResult(valid=False, severity="error")
+
+    chain = Chain(execution_handler=reject)
+    info = InterceptorInfo.model_validate(
+        {
+            "name": "v",
+            "type": "validation",
+            "mode": "enforce",
+            "hooks": [{"events": ["*"], "phase": "later"}, {"events": ["*"], "phase": "request"}],
+        }
+    )
+    chain.add_entry(ChainEntry(interceptor=info, target=None))  # type: ignore[arg-type]
+    result = await chain.execute(
+        ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+    )
+    assert result.status == "validation_failed"
+
+
+class TestNames:
+    @staticmethod
+    def build(*names: str) -> MCPServer:
+        ext = Interceptors()
+
+        async def ok(inv: Invocation) -> ValidationResult:
+            return ValidationResult(valid=True)
+
+        for name in names:
+            ext.validator(name, events=["tools/call"], phase="request")(ok)
+        return MCPServer("s", extensions=[ext])
+
+    async def test_duplicate_name_across_servers_rejected_and_nothing_added(self) -> None:
+        async with Client(self.build("policy")) as a, Client(self.build("other", "policy")) as b:
+            chain = Chain()
+            await chain.add_server(a)
+            with pytest.raises(ValueError, match="'policy' is already in the chain"):
+                await chain.add_server(b)
+            assert [e.interceptor.name for e in chain.entries] == ["policy"]
+
+    async def test_rejected_override_adds_nothing(self) -> None:
+        widened = InterceptorOverrides(hooks=[Hook(events=["*"], phase="request")])
+        async with Client(self.build("first", "second")) as client:
+            chain = Chain()
+            with pytest.raises(ValueError, match="widens"):
+                await chain.add_server(client, overrides={"second": widened})
+            assert chain.entries == []
+
+    async def test_unsupported_type_is_skipped_unless_selected(self) -> None:
+        chain = Chain()
+        info = InterceptorInfo(name="log", type="sink", hooks=[Hook(events=["*"], phase="request")])
+        chain.add_entry(ChainEntry(interceptor=info, target=None))  # type: ignore[arg-type]
+        params = ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload="original")
+        result = await chain.execute(params)
+        assert result.status == "success" and result.final_payload == "original"
+        params.interceptors = ["log"]
+        with pytest.raises(ValueError, match="unsupported type 'sink'"):
+            await chain.execute(params)
+
+    async def test_selecting_an_unknown_name_raises(self) -> None:
+        async with Client(self.build("policy")) as client:
+            chain = Chain()
+            await chain.add_server(client)
+            with pytest.raises(ValueError, match="not in the chain: polcy"):
+                await chain.execute(
+                    ChainExecutionParams(
+                        event="tools/call",
+                        phase="request",
+                        direction="receiving",
+                        payload={},
+                        interceptors=["policy", "polcy"],
+                    )
+                )
 
 
 class TestOverrides:
@@ -434,7 +685,9 @@ class TestOverrides:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client, overrides={"b": InterceptorOverrides(priority_hint=-200)})
-            await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload=[]))
+            await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload=[])
+            )
 
         assert order == ["b", "a"]
 
@@ -448,7 +701,9 @@ class TestOverrides:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client, overrides={"auditor": InterceptorOverrides(mode="active")})
-            result = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
+            result = await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+            )
 
         assert result.status == "validation_failed"
 
@@ -463,8 +718,12 @@ class TestOverrides:
         async with Client(MCPServer("s", extensions=[ext])) as client:
             chain = Chain()
             await chain.add_server(client, overrides={"wide": narrowed})
-            skipped = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload={}))
-            still_hooked = await chain.execute(ChainExecutionParams(event="prompts/get", phase="request", payload={}))
+            skipped = await chain.execute(
+                ChainExecutionParams(event="tools/call", phase="request", direction="receiving", payload={})
+            )
+            still_hooked = await chain.execute(
+                ChainExecutionParams(event="prompts/get", phase="request", direction="receiving", payload={})
+            )
 
         assert skipped.status == "success", "narrowed hooks exclude tools/call"
         assert still_hooked.status == "validation_failed"
@@ -498,6 +757,7 @@ async def test_name_filter_and_config_delivery() -> None:
             ChainExecutionParams(
                 event="tools/call",
                 phase="request",
+                direction="receiving",
                 payload={},
                 interceptors=["checked"],
                 config={"checked": {"strict": True}},

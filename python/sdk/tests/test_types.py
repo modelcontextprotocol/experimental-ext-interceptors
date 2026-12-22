@@ -4,7 +4,10 @@
 
 """Unit tests for the wire types (SEP-2624)."""
 
+import functools
+
 import pytest
+from pydantic import ValidationError
 
 from mcp_ext_interceptors.interceptor import Invocation, Mutator, Validator, build_hooks
 from mcp_ext_interceptors.types import (
@@ -16,6 +19,7 @@ from mcp_ext_interceptors.types import (
     PhasePriority,
     UnknownInterceptorResult,
     ValidationResult,
+    ValidationSuggestion,
     hooks_contain_event,
     is_hook_subset,
     matches_hooks,
@@ -62,8 +66,35 @@ class TestWireSerialization:
             "event": "tools/call",
             "phase": "request",
             "payload": {"x": 1},
-            "timeoutMs": 5000.0,
+            "timeoutMs": 5000,
         }
+        assert isinstance(wire["timeoutMs"], int), "some SDKs reject 5000.0"
+
+    @pytest.mark.parametrize("value", [5000, 5000.0, 0.5])
+    def test_timeout_accepts_either_number_form(self, value: float) -> None:
+        raw = {"name": "v", "event": "tools/call", "phase": "request", "payload": {}, "timeoutMs": value}
+        assert InvokeInterceptorParams.model_validate(raw).timeout_ms == value
+
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_timeout_must_be_positive(self, value: int) -> None:
+        with pytest.raises(ValidationError):
+            InvokeInterceptorParams(name="v", event="tools/call", phase="request", payload={}, timeout_ms=value)
+
+    def test_null_required_fields_stay_on_the_wire(self) -> None:
+        params = InvokeInterceptorParams(name="v", event="tools/call", phase="request", payload=None)
+        assert params.model_dump(by_alias=True, mode="json", exclude_none=True)["payload"] is None
+        mutation = MutationResult(modified=True, payload=None)
+        assert mutation.model_dump(by_alias=True, mode="json", exclude_none=True)["payload"] is None
+        suggestion = ValidationSuggestion(path="a", value=None)
+        assert suggestion.model_dump(by_alias=True, mode="json", exclude_none=True) == {"path": "a", "value": None}
+
+    def test_forgotten_payload_and_value_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            MutationResult(modified=True)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            ValidationSuggestion(path="a")  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            InvokeInterceptorParams(name="v", event="tools/call", phase="request")  # type: ignore[call-arg]
 
     def test_defaults_omitted_fields(self) -> None:
         info = InterceptorInfo(name="v", type="validation", hooks=[])
@@ -104,6 +135,15 @@ class TestParseInvokeResult:
         )
         assert isinstance(parsed, MutationResult)
         assert parsed.payload == {"a": 1}
+
+    def test_mutation_payload_required_only_when_modified(self) -> None:
+        raw = {"type": "mutation", "interceptor": "m", "phase": "response"}
+        assert isinstance(parse_invoke_result({**raw, "modified": False}), MutationResult)
+        with pytest.raises(ValidationError):
+            parse_invoke_result({**raw, "modified": True})
+
+    def test_missing_phase_is_not_read_as_request(self) -> None:
+        assert parse_invoke_result({"type": "validation", "valid": True}).phase is None
 
     def test_unknown_type_degrades_gracefully(self) -> None:
         parsed = parse_invoke_result(
@@ -209,6 +249,20 @@ class TestAuthorApi:
         with pytest.raises(ValueError, match="must have type 'mutation'"):
             Mutator(info=self._info("validation"), handler=self._mutate)
 
+    def test_sync_handler_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must be an async function"):
+            Validator(info=self._info("validation"), handler=lambda inv: ValidationResult(valid=True))  # type: ignore[arg-type,return-value]
+        with pytest.raises(ValueError, match="must be an async function"):
+            Mutator(info=self._info("mutation"), handler=lambda inv: None)  # type: ignore[arg-type,return-value]
+
+    def test_async_callables_accepted(self) -> None:
+        class Check:
+            async def __call__(self, inv: Invocation) -> ValidationResult:
+                return ValidationResult(valid=True)
+
+        Validator(info=self._info("validation"), handler=Check())
+        Validator(info=self._info("validation"), handler=functools.partial(self._ok))
+
     def test_build_hooks_single(self) -> None:
         assert build_hooks(events=["tools/call"], phase="request", hooks=None) == [
             Hook(events=["tools/call"], phase="request")
@@ -223,6 +277,8 @@ class TestAuthorApi:
             build_hooks(events=["a"], phase="request", hooks=[Hook(events=["a"], phase="request")])
         with pytest.raises(ValueError, match="required"):
             build_hooks(events=["a"], phase=None, hooks=None)
+        with pytest.raises(ValueError, match="must be a list"):
+            build_hooks(events="tools/call", phase="request", hooks=None)
         with pytest.raises(ValueError, match="must not be empty"):
             build_hooks(events=[], phase="request", hooks=None)
         with pytest.raises(ValueError, match="must not be empty"):

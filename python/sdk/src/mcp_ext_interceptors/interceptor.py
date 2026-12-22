@@ -12,6 +12,8 @@ before returning it to the invoker.
 
 from __future__ import annotations
 
+import functools
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +50,14 @@ ValidatorHandler = Callable[[Invocation], Awaitable[ValidationResult]]
 MutatorHandler = Callable[[Invocation], Awaitable[MutationResult]]
 
 
+def _require_async(name: str, handler: Any) -> None:
+    fn = handler
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    if not (inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))):
+        raise ValueError(f"handler for interceptor {name!r} must be an async function")
+
+
 @dataclass(kw_only=True)
 class Validator:
     """A validation interceptor: descriptor plus its handler."""
@@ -58,6 +68,7 @@ class Validator:
     def __post_init__(self) -> None:
         if self.info.type != TYPE_VALIDATION:
             raise ValueError(f"Validator {self.info.name!r} must have type {TYPE_VALIDATION!r}, got {self.info.type!r}")
+        _require_async(self.info.name, self.handler)
 
 
 @dataclass(kw_only=True)
@@ -70,6 +81,7 @@ class Mutator:
     def __post_init__(self) -> None:
         if self.info.type != TYPE_MUTATION:
             raise ValueError(f"Mutator {self.info.name!r} must have type {TYPE_MUTATION!r}, got {self.info.type!r}")
+        _require_async(self.info.name, self.handler)
 
 
 RegisteredInterceptor = Validator | Mutator
@@ -90,6 +102,8 @@ def build_hooks(
         return list(hooks)
     if events is None or phase is None:
         raise ValueError("events= and phase= are required when hooks= is not given")
+    if isinstance(events, str):
+        raise ValueError(f"events must be a list of event names, got the string {events!r}")
     if not events:
         raise ValueError("events must not be empty")
     return [Hook(events=list(events), phase=phase)]

@@ -61,9 +61,10 @@ jobs:
               ],
               python: [
                 'Python CI / Linting',
-                'Python CI / Unit Tests (3.10)',
                 'Python CI / Unit Tests (3.11)',
-                'Python CI / Unit Tests (3.12)'
+                'Python CI / Unit Tests (3.12)',
+                'Python CI / Unit Tests (3.13)',
+                'Python CI / Unit Tests (3.14)'
               ],
               go: [
                 'Go CI / Linting',

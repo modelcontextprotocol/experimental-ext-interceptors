@@ -4,6 +4,7 @@
 
 """Integration tests: Interceptors extension hosted on an in-memory MCP server."""
 
+import time
 from typing import Any
 
 import anyio
@@ -12,9 +13,15 @@ from mcp.client.client import Client
 from mcp.server import MCPServer
 from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
+from mcp_types import INVALID_PARAMS
 from pydantic import TypeAdapter
 
-from mcp_ext_interceptors.client import invoke_interceptor, list_interceptors, read_interceptors_capability
+from mcp_ext_interceptors.client import (
+    _InvokeInterceptorRequest,
+    invoke_interceptor,
+    list_interceptors,
+    read_interceptors_capability,
+)
 from mcp_ext_interceptors.interceptor import Invocation
 from mcp_ext_interceptors.server import Interceptors
 from mcp_ext_interceptors.types import (
@@ -144,8 +151,6 @@ class TestInvoke:
 
     async def test_wire_shape_is_flat(self, server: MCPServer) -> None:
         """The invoke result body is the flat SEP shape, not nested under a type key."""
-        from mcp_ext_interceptors.client import _InvokeInterceptorRequest
-
         async with Client(server) as client:
             raw = await client.session.send_request(
                 _InvokeInterceptorRequest(
@@ -159,7 +164,7 @@ class TestInvoke:
         assert raw["valid"] is False
         assert raw["interceptor"] == "param-check"
         assert raw["phase"] == "request"
-        assert "durationMs" in raw
+        assert isinstance(raw["durationMs"], int), "some SDKs reject fractional milliseconds"
         assert "validation" not in raw and "mutation" not in raw
 
     async def test_unknown_name(self, server: MCPServer) -> None:
@@ -182,11 +187,71 @@ class TestInvoke:
                 await invoke_interceptor(client, name="param-check", event="tools/call", phase="response", payload={})
         assert exc_info.value.code == INTERCEPTOR_VALIDATION_FAILED
 
-    async def test_handler_crash(self, server: MCPServer) -> None:
+    async def test_handler_crash(self, server: MCPServer, caplog: pytest.LogCaptureFixture) -> None:
         async with Client(server) as client:
             with pytest.raises(MCPError) as exc_info:
                 await invoke_interceptor(client, name="crasher", event="tools/call", phase="request", payload={})
         assert exc_info.value.code == INTERCEPTOR_MUTATION_FAILED
+        assert exc_info.value.error.data == {"interceptor": "crasher", "reason": "handler raised an exception"}
+        assert "boom" in caplog.text, "the detail goes to the log"
+
+    @pytest.mark.parametrize("returned", [None, {"valid": True}])
+    async def test_handler_returning_no_result_model(self, returned: Any) -> None:
+        ext = Interceptors()
+
+        @ext.validator("odd", events=["tools/call"], phase="request")
+        async def odd(inv: Invocation) -> ValidationResult:
+            return returned  # type: ignore[no-any-return]
+
+        async with Client(MCPServer("s", extensions=[ext])) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await invoke_interceptor(client, name="odd", event="tools/call", phase="request", payload={})
+        assert exc_info.value.code == INTERCEPTOR_MUTATION_FAILED
+        assert exc_info.value.error.data["interceptor"] == "odd"
+        assert type(returned).__name__ in exc_info.value.error.data["reason"]
+
+    async def test_null_payload_round_trip(self) -> None:
+        ext = Interceptors()
+        seen: list[Any] = []
+
+        @ext.mutator("nuller", events=["tools/call"], phase="request")
+        async def nuller(inv: Invocation) -> MutationResult:
+            seen.append(inv.payload)
+            return MutationResult(modified=True, payload=None)
+
+        async with Client(MCPServer("s", extensions=[ext])) as client:
+            result = await invoke_interceptor(client, name="nuller", event="tools/call", phase="request", payload=None)
+        assert seen == [None]
+        assert isinstance(result, MutationResult) and result.modified and result.payload is None
+
+    @pytest.mark.parametrize("raises", [False, True])
+    async def test_timeout_enforced_when_handler_blocks_the_event_loop(self, raises: bool) -> None:
+        ext = Interceptors()
+
+        @ext.validator("blocker", events=["tools/call"], phase="request")
+        async def blocker(inv: Invocation) -> ValidationResult:
+            time.sleep(0.05)
+            if raises:
+                raise RuntimeError("late")
+            return ValidationResult(valid=True)
+
+        async with Client(MCPServer("s", extensions=[ext])) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await invoke_interceptor(
+                    client, name="blocker", event="tools/call", phase="request", payload={}, timeout_ms=5
+                )
+        assert exc_info.value.code == INTERCEPTOR_TIMEOUT
+
+    async def test_non_positive_timeout_is_invalid_params(self, server: MCPServer) -> None:
+        params = InvokeInterceptorParams(name="param-check", event="tools/call", phase="request", payload={})
+        params.timeout_ms = 0  # not re-validated on assignment
+        async with Client(server) as client:
+            with pytest.raises(MCPError) as exc_info:
+                await client.session.send_request(
+                    _InvokeInterceptorRequest.model_construct(method="interceptor/invoke", params=params),
+                    TypeAdapter(dict[str, Any]),
+                )
+        assert exc_info.value.code == INVALID_PARAMS
 
     async def test_timeout(self, server: MCPServer) -> None:
         async with Client(server) as client:
@@ -247,10 +312,12 @@ class TestCapability:
         assert cap is not None
         assert cap.supported_events == ["*", "llm/completion", "tools/call"]
 
-    async def test_dropped_on_legacy_handshake_but_methods_work(self, server: MCPServer) -> None:
+    async def test_methods_work_on_legacy_handshake(self, server: MCPServer) -> None:
         async with Client(server, mode="legacy") as client:
             assert client.protocol_version == "2025-11-25"
-            assert read_interceptors_capability(client.server_capabilities) is None
+            # mcp before 2.4.0 drops the capability on this handshake.
+            cap = read_interceptors_capability(client.server_capabilities)
+            assert cap is None or cap.supported_events == ["*", "llm/completion", "tools/call"]
             result = await list_interceptors(client)
             assert {i.name for i in result.interceptors} == ALL_NAMES
             invoked = await invoke_interceptor(
@@ -276,6 +343,15 @@ class TestRegistration:
             @interceptors.validator("param-check", events=["tools/call"], phase="request")
             async def dup(inv: Invocation) -> ValidationResult:
                 return ValidationResult(valid=True)
+
+    def test_unknown_mode_and_phase_rejected(self) -> None:
+        async def ok(inv: Invocation) -> ValidationResult:
+            return ValidationResult(valid=True)
+
+        with pytest.raises(ValueError, match="unknown mode 'audti'"):
+            Interceptors().validator("v", events=["*"], phase="request", mode="audti")(ok)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="unknown phase 'both'"):
+            Interceptors().validator("v", events=["*"], phase="both")(ok)  # type: ignore[arg-type]
 
     def test_settings_shape(self) -> None:
         assert build_extension().settings() == {"supportedEvents": ["*", "llm/completion", "tools/call"]}

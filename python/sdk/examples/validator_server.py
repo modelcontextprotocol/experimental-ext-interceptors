@@ -2,7 +2,7 @@
 # Use of this source code is governed by an Apache-2.0
 # license that can be found in the LICENSE file.
 
-"""A server hosting a validation interceptor, plus a client driving it through a chain.
+"""An interceptor server with a validator, and a client that checks calls to a tool server with it.
 
 The validator guards `tools/call` requests and rejects payloads containing
 dangerous shell patterns. Run with: `uv run python examples/validator_server.py`
@@ -51,8 +51,8 @@ async def block_dangerous(inv: Invocation) -> ValidationResult:
     return ValidationResult(valid=True)
 
 
-def build_server() -> MCPServer:
-    server = MCPServer("validator-example", extensions=[interceptors])
+def build_tool_server() -> MCPServer:
+    server = MCPServer("echo-tools")
 
     @server.tool()
     def echo(text: str) -> str:
@@ -63,20 +63,28 @@ def build_server() -> MCPServer:
 
 
 async def demo() -> None:
-    async with Client(build_server()) as client:
-        capability = read_interceptors_capability(client.server_capabilities)
+    interceptor_server = MCPServer("validator-example", extensions=[interceptors])
+    async with Client(interceptor_server) as guard, Client(build_tool_server()) as tools:
+        capability = read_interceptors_capability(guard.server_capabilities)
         print(f"advertised capability: {capability}")
 
         chain = Chain()
-        await chain.add_server(client)
+        await chain.add_server(guard)
 
         async def guarded_call(arguments: dict[str, Any]) -> None:
-            payload = {"method": "tools/call", "params": {"name": "echo", "arguments": arguments}}
-            outcome = await chain.execute(ChainExecutionParams(event="tools/call", phase="request", payload=payload))
+            outcome = await chain.execute(
+                ChainExecutionParams(
+                    event="tools/call",
+                    phase="request",
+                    direction="sending",
+                    payload={"name": "echo", "arguments": arguments},
+                )
+            )
             if outcome.status != "success":
                 print(f"BLOCKED: {outcome.aborted_at}")
                 return
-            result = await client.call_tool("echo", arguments)
+            # Send what the chain returned: a mutator may have changed it.
+            result = await tools.call_tool(outcome.final_payload["name"], outcome.final_payload["arguments"])
             print(f"allowed -> {result.content[0].text}")  # type: ignore[union-attr]
 
         await guarded_call({"text": "hello world"})

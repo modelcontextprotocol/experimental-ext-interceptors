@@ -4,8 +4,6 @@
 
 """Wire types and constants for MCP Interceptors (SEP-2624).
 
-Models follow the SEP text as amended by the pending capability-key change
-(SEP-2133 extensions format) and the InterceptorOverrides chain extension.
 All models serialize camelCase on the wire and accept snake_case in Python,
 matching the mcp-types conventions.
 """
@@ -13,10 +11,10 @@ matching the mcp-types conventions.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Literal
+from typing import Annotated, Any, ClassVar, Final, Literal
 
 import mcp.types as mcp_types
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 from pydantic.alias_generators import to_camel
 
 # JSON-RPC methods defined by the SEP. Note: list is plural, invoke is singular.
@@ -24,11 +22,11 @@ METHOD_LIST: Final = "interceptors/list"
 METHOD_INVOKE: Final = "interceptor/invoke"
 
 # Extension identifier used as the capability key under `capabilities.extensions`
-# (SEP-2133 format, per the capability-alignment amendment to SEP-2624).
+# (SEP-2133 format).
 EXTENSION_ID: Final = "io.modelcontextprotocol/interceptors"
 
-# Interceptor types. The SEP defines exactly these two; the `type` fields below
-# are typed as open strings so a future third type is not a breaking change.
+# Interceptor types this SDK implements. The SEP also defines `sink`. The `type`
+# fields below are open strings, so other types still parse.
 TYPE_VALIDATION: Final = "validation"
 TYPE_MUTATION: Final = "mutation"
 
@@ -56,6 +54,9 @@ Phase = Literal["request", "response"]
 Mode = Literal["active", "audit"]
 Severity = Literal["info", "warn", "error"]
 
+# Peers may send either number form; this SDK sends whole milliseconds.
+TimeoutMs = Annotated[int | float, Field(gt=0)]
+
 
 class InterceptorModel(BaseModel):
     """Base class for all interceptor wire types: camelCase on the wire."""
@@ -63,11 +64,30 @@ class InterceptorModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
+class _KeepNull(BaseModel):
+    """Keeps a required field on the wire when its value is null.
+
+    The MCP SDK serializes with `exclude_none`, which would drop it.
+    """
+
+    _nullable: ClassVar[str]
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        data.setdefault(self._nullable, None)
+        return data
+
+
 class Hook(InterceptorModel):
-    """One hook entry: a set of lifecycle events and a single phase."""
+    """One hook entry: a set of lifecycle events and a single phase.
+
+    `phase` is an open string so that one unknown value does not fail a whole
+    `interceptors/list` response. A hook with an unknown phase never matches.
+    """
 
     events: list[str]
-    phase: Phase
+    phase: str
 
 
 class PhasePriority(InterceptorModel):
@@ -106,14 +126,18 @@ class InvocationContext(InterceptorModel):
 
 
 class InterceptorInfo(InterceptorModel):
-    """The interceptor descriptor, as listed by `interceptors/list`."""
+    """The interceptor descriptor, as listed by `interceptors/list`.
+
+    `mode` is an open string for the same reason as `Hook.phase`. Anything other
+    than "audit" is treated as active, so an unknown mode still enforces.
+    """
 
     name: str
     version: str | None = None
     description: str | None = None
     type: str
     hooks: list[Hook]
-    mode: Mode = "active"
+    mode: str = "active"
     fail_open: bool = False
     priority_hint: PriorityHint | None = None
     compat: Compat | None = None
@@ -126,18 +150,20 @@ class ValidationMessage(InterceptorModel):
     path: str | None = None
 
 
-class ValidationSuggestion(InterceptorModel):
+class ValidationSuggestion(_KeepNull, InterceptorModel):
+    _nullable = "value"
+
     path: str
-    value: Any = None
+    value: Any
 
 
 class _ResultCommon(InterceptorModel):
-    # `interceptor` and `phase` default to placeholder values so handler
-    # authors can construct results from the type-specific fields alone; the
-    # serving side stamps the real values before returning them on the wire.
-    interceptor: str = ""
-    phase: Phase = "request"
-    duration_ms: float | None = None
+    # `interceptor` and `phase` are optional so handler authors can construct
+    # results from the type-specific fields alone. The serving side stamps them,
+    # and `invoke_interceptor` fills them in if a server leaves them out.
+    interceptor: str | None = None
+    phase: Phase | None = None
+    duration_ms: int | float | None = None
     info: dict[str, Any] | None = None
 
 
@@ -151,12 +177,14 @@ class ValidationResult(_ResultCommon):
     suggestions: list[ValidationSuggestion] | None = None
 
 
-class MutationResult(_ResultCommon):
+class MutationResult(_KeepNull, _ResultCommon):
     """Result of a mutation interceptor: the (possibly) transformed payload."""
+
+    _nullable = "payload"
 
     type: Literal["mutation"] = "mutation"
     modified: bool
-    payload: Any = None
+    payload: Any
 
 
 class UnknownInterceptorResult(_ResultCommon):
@@ -175,11 +203,16 @@ AnyInvokeResult = ValidationResult | MutationResult | UnknownInterceptorResult
 
 
 def parse_invoke_result(raw: Mapping[str, Any]) -> AnyInvokeResult:
-    """Parse a raw `interceptor/invoke` result body, tolerating unknown types."""
+    """Parse a raw `interceptor/invoke` result body, tolerating unknown types.
+
+    A mutation result must carry a `payload` when `modified` is true.
+    """
     result_type = raw.get("type")
     if result_type == TYPE_VALIDATION:
         return ValidationResult.model_validate(raw)
     if result_type == TYPE_MUTATION:
+        if raw.get("modified") is False:
+            raw = {"payload": None, **raw}
         return MutationResult.model_validate(raw)
     return UnknownInterceptorResult.model_validate(raw)
 
@@ -202,15 +235,17 @@ class ListInterceptorsResult(mcp_types.Result):
     interceptors: list[InterceptorInfo]
 
 
-class InvokeInterceptorParams(mcp_types.RequestParams):
+class InvokeInterceptorParams(_KeepNull, mcp_types.RequestParams):
     """Params for `interceptor/invoke`."""
+
+    _nullable = "payload"
 
     name: str
     event: str
     phase: Phase
-    payload: Any = None
+    payload: Any
     config: dict[str, Any] | None = None
-    timeout_ms: float | None = None
+    timeout_ms: TimeoutMs | None = None
     context: InvocationContext | None = None
 
 
@@ -224,7 +259,7 @@ def resolve_priority(hint: PriorityHint | None, phase: Phase) -> int:
     return 0 if value is None else value
 
 
-def matches_hooks(hooks: Sequence[Hook], event: str, phase: Phase) -> bool:
+def matches_hooks(hooks: Sequence[Hook], event: str, phase: str) -> bool:
     """Whether any hook entry covers the given event and phase.
 
     An event is covered by a literal match or by the `"*"` wildcard.

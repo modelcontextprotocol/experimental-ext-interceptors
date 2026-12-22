@@ -51,7 +51,7 @@ async with Client(server_or_url) as client:
 
 ## Chain execution
 
-`Chain` implements the SEP's orchestration convenience: discover across one or more servers, merge and sort by priority, and execute with the trust-boundary-aware model (sending: mutate sequentially, then validate in parallel; receiving: validate, then mutate). Only `severity: "error"` blocks, audit-mode interceptors never block, and mutations are atomic (all-or-none).
+`Chain` is a helper of this SDK. The SEP defines how an invoker orders and applies interceptors, not a chain type. `Chain` discovers interceptors across one or more servers, sorts mutators by priority, and runs them with the SEP's execution model (sending: mutate sequentially, then validate in parallel; receiving: validate, then mutate). Only `severity: "error"` blocks, audit-mode interceptors never block, and mutations are atomic (all-or-none).
 
 ```python
 from mcp_ext_interceptors import Chain, ChainExecutionParams, InterceptorOverrides
@@ -69,15 +69,19 @@ if outcome.status == "success":
 
 `InterceptorOverrides` lets the invoker adjust `failOpen`, `priorityHint`, `mode`, and `timeoutMs`, and narrow (never widen) the hooks of a discovered interceptor without touching the server-side declaration.
 
-`direction` tells the chain which side of the trust boundary it guards; when omitted it is derived from the phase (request → receiving, response → sending), matching the Go SDK.
+`direction` is required and says which side of the trust boundary the caller is on. A client about to send a request passes `"sending"`; the server receiving it passes `"receiving"`. Forward `outcome.final_payload`, not the payload you passed in.
+
+Interceptor names must be unique within a chain. Naming an interceptor the chain does not have in `interceptors=[...]` raises `ValueError`.
+
+Sinks are not supported yet. The chain logs a warning and skips them.
 
 ## Capability advertisement
 
-Servers advertise `capabilities.extensions["io.modelcontextprotocol/interceptors"] = {"supportedEvents": [...]}` (SEP-2133 extensions format). On legacy-handshake connections (2025-11-25 and older) the wire schema has no `extensions` field, so the advertisement is silently dropped even though `interceptors/list` and `interceptor/invoke` keep working — treat an absent capability as "unknown" and probe `interceptors/list`. `read_interceptors_capability(client.server_capabilities)` handles both cases.
+Servers advertise `capabilities.extensions["io.modelcontextprotocol/interceptors"] = {"supportedEvents": [...]}` (SEP-2133 extensions format). On legacy-handshake connections (2025-11-25 and older), `mcp` before 2.4.0 drops the advertisement, although `interceptors/list` and `interceptor/invoke` keep working. Treat an absent capability as "unknown" and probe `interceptors/list`. `read_interceptors_capability(client.server_capabilities)` returns `None` in that case.
 
 ## Examples
 
-- [`examples/validator_server.py`](examples/validator_server.py) — a guardrail validator blocking dangerous tool calls, driven through a chain.
+- [`examples/validator_server.py`](examples/validator_server.py) — a guardrail validator on its own server, checking calls to a separate tool server.
 - [`examples/mutator_server.py`](examples/mutator_server.py) — a PII redactor with phase-specific priorities.
 
 ## Development
@@ -88,7 +92,7 @@ uv run pytest    # exercises both protocol eras over in-memory transport
 uv run ruff check && uv run mypy src
 ```
 
-See [docs/CONFORMANCE.md](docs/CONFORMANCE.md) for the SEP-clause-to-code mapping and deliberate divergences from the other SDKs in this repo.
+See [docs/CONFORMANCE.md](docs/CONFORMANCE.md) for the SEP-clause-to-code mapping and differences from the other SDKs in this repo.
 
 ## License
 

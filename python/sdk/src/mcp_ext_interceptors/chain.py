@@ -2,10 +2,11 @@
 # Use of this source code is governed by an Apache-2.0
 # license that can be found in the LICENSE file.
 
-"""Chain orchestrator: the SDK-side convenience utility from SEP-2624.
+"""Chain: an invoker-side helper of this SDK.
 
-Discovers interceptors from one or more MCP servers, merges them into a single
-chain, and executes them with the SEP's trust-boundary-aware execution model:
+SEP-2624 defines how an invoker orders and applies interceptors, not a chain
+type. This helper discovers interceptors from one or more MCP servers and runs
+them with the SEP's execution model:
 
 - Sending:   Mutate (sequential, by priority) -> Validate (parallel) -> Send
 - Receiving: Validate (parallel) -> Mutate (sequential, by priority) -> Process
@@ -39,6 +40,8 @@ from mcp_ext_interceptors.types import (
     MutationResult,
     Phase,
     PriorityHint,
+    Severity,
+    TimeoutMs,
     ValidationResult,
     is_hook_subset,
     matches_hooks,
@@ -49,6 +52,9 @@ logger = logging.getLogger(__name__)
 
 Direction = Literal["sending", "receiving"]
 ChainStatus = Literal["success", "validation_failed", "mutation_failed", "timeout"]
+
+# Extra time for a server's own timeout error to arrive before the invoker gives up.
+_TIMEOUT_GRACE_S = 1.0
 
 
 class InterceptorOverrides(InterceptorModel):
@@ -61,7 +67,7 @@ class InterceptorOverrides(InterceptorModel):
     fail_open: bool | None = None
     priority_hint: PriorityHint | None = None
     mode: Mode | None = None
-    timeout_ms: float | None = None
+    timeout_ms: TimeoutMs | None = None
     hooks: list[Hook] | None = None
 
 
@@ -73,7 +79,7 @@ class ChainEntry:
     target: InvokerTarget
     overrides: InterceptorOverrides | None = None
 
-    def effective_mode(self) -> Mode:
+    def effective_mode(self) -> str:
         if self.overrides is not None and self.overrides.mode is not None:
             return self.overrides.mode
         return self.interceptor.mode
@@ -106,18 +112,22 @@ class ChainExecutionParams:
     event: str
     phase: Phase
     payload: Any
+    direction: Direction
+    """Which side of the trust boundary the caller is on.
+
+    The SEP orders execution by direction, and the phase does not determine it:
+    a client about to send a request is "sending", the server it goes to is
+    "receiving".
+    """
     interceptors: list[str] | None = None
+    """Names to run. A name the chain does not have, or cannot run, raises `ValueError`."""
     config: dict[str, dict[str, Any]] | None = None
     timeout_ms: float | None = None
     context: InvocationContext | None = None
-    direction: Direction | None = None
-    """Which side of the trust boundary this chain guards.
 
-    The SEP orders execution by data-flow direction. When omitted it is
-    derived from the phase the way the Go SDK does: request -> receiving,
-    response -> sending. An invoker sitting on the sending side of a request
-    (e.g. a client about to send tools/call) should pass "sending" explicitly.
-    """
+    def __post_init__(self) -> None:
+        if self.timeout_ms is not None and self.timeout_ms <= 0:
+            raise ValueError("timeout_ms must be greater than zero")
 
 
 class ValidationSummary(InterceptorModel):
@@ -127,6 +137,12 @@ class ValidationSummary(InterceptorModel):
 
 
 class AbortInfo(InterceptorModel):
+    """Where the chain stopped.
+
+    On a chain timeout, `interceptor` is the first one still running, or empty
+    if none was.
+    """
+
     interceptor: str
     reason: str
     type: Literal["validation", "mutation", "timeout"]
@@ -159,7 +175,11 @@ ExecutionHandler = Callable[["ChainEntry", InvokeInterceptorParams, _Sender], Aw
 
 
 class Chain:
-    """Merges interceptors from multiple servers and executes them per the SEP."""
+    """Merges interceptors from multiple servers and executes them per the SEP.
+
+    Selection, config and abort info use the interceptor name, so names must be
+    unique across the servers in one chain.
+    """
 
     def __init__(self, *, execution_handler: ExecutionHandler | None = None) -> None:
         self.entries: list[ChainEntry] = []
@@ -171,31 +191,50 @@ class Chain:
         *,
         overrides: Mapping[str, InterceptorOverrides] | None = None,
     ) -> list[ChainEntry]:
-        """Discover interceptors on `target` via `interceptors/list` and add them."""
+        """Discover interceptors on `target` via `interceptors/list` and add them.
+
+        Adds all of them or, if one is rejected, none.
+        """
         listed = await list_interceptors(target)
-        added: list[ChainEntry] = []
-        for info in listed.interceptors:
-            entry = ChainEntry(
+        added = [
+            ChainEntry(
                 interceptor=info,
                 target=target,
                 overrides=overrides.get(info.name) if overrides else None,
             )
-            self.add_entry(entry)
-            added.append(entry)
+            for info in listed.interceptors
+        ]
+        self._add(added)
         return added
 
     def add_entry(self, entry: ChainEntry) -> None:
-        """Add one entry, validating that hook overrides only narrow."""
-        overrides = entry.overrides
-        if overrides is not None and overrides.hooks is not None:
-            if not is_hook_subset(overrides.hooks, entry.interceptor.hooks):
-                raise ValueError(
-                    f"hook override for {entry.interceptor.name!r} widens the declared hooks; overrides may only narrow"
-                )
-        self.entries.append(entry)
+        """Add one entry, rejecting duplicate names and hook overrides that widen."""
+        self._add([entry])
+
+    def _add(self, entries: list[ChainEntry]) -> None:
+        names = {entry.interceptor.name for entry in self.entries}
+        for entry in entries:
+            name = entry.interceptor.name
+            if name in names:
+                raise ValueError(f"interceptor {name!r} is already in the chain")
+            names.add(name)
+            overrides = entry.overrides
+            if overrides is not None and overrides.hooks is not None:
+                if not is_hook_subset(overrides.hooks, entry.interceptor.hooks):
+                    raise ValueError(f"hook override for {name!r} widens the declared hooks; overrides may only narrow")
+        self.entries.extend(entries)
 
     async def execute(self, params: ChainExecutionParams) -> ChainExecutionResult:
         """Execute the chain for one event/phase, enforcing the SEP execution model."""
+        if params.interceptors is not None:
+            missing = set(params.interceptors) - {entry.interceptor.name for entry in self.entries}
+            if missing:
+                raise ValueError(f"interceptors not in the chain: {', '.join(sorted(missing))}")
+            for entry in self.entries:
+                info = entry.interceptor
+                if info.name in params.interceptors and info.type not in (TYPE_VALIDATION, TYPE_MUTATION):
+                    raise ValueError(f"interceptor {info.name!r} has unsupported type {info.type!r}")
+
         start = time.monotonic()
         result = ChainExecutionResult(status="success", event=params.event, phase=params.phase)
 
@@ -213,14 +252,13 @@ class Chain:
         for entry in selected:
             if entry.interceptor.type not in (TYPE_VALIDATION, TYPE_MUTATION):
                 logger.warning(
-                    "skipping interceptor %r with unknown type %r", entry.interceptor.name, entry.interceptor.type
+                    "skipping interceptor %r with unsupported type %r", entry.interceptor.name, entry.interceptor.type
                 )
 
-        direction: Direction = params.direction or ("receiving" if params.phase == "request" else "sending")
         state = _ExecutionState(payload=params.payload)
 
         async def body() -> None:
-            if direction == "receiving":
+            if params.direction == "receiving":
                 await self._run_validators(validators, params, state, result)
                 if result.aborted_at is None:
                     await self._run_mutators(mutators, params, state, result)
@@ -232,14 +270,15 @@ class Chain:
         if params.timeout_ms is not None:
             with anyio.move_on_after(params.timeout_ms / 1000) as scope:
                 await body()
-            # cancel_called rather than cancelled_caught: the deadline is
-            # enforced even if an invocation absorbs the cancellation.
-            if scope.cancel_called:
+            # The deadline holds even if an invocation absorbed the cancellation,
+            # or blocked the event loop so that it was never delivered.
+            if scope.cancel_called or anyio.current_time() >= scope.deadline:
+                reason = f"chain timeout of {params.timeout_ms}ms exceeded"
+                if state.in_flight:
+                    reason += f" while running {', '.join(state.in_flight)}"
                 result.status = "timeout"
                 result.aborted_at = AbortInfo(
-                    interceptor=state.in_flight or "",
-                    reason=f"chain timeout of {params.timeout_ms}ms exceeded",
-                    type="timeout",
+                    interceptor=state.in_flight[0] if state.in_flight else "", reason=reason, type="timeout"
                 )
         else:
             await body()
@@ -260,45 +299,46 @@ class Chain:
     ) -> None:
         if not validators:
             return
-        outcomes: list[tuple[AnyInvokeResult | None, Exception | None]] = [(None, None)] * len(validators)
+        outcomes: dict[int, AnyInvokeResult | Exception] = {}
+        state.in_flight = [entry.interceptor.name for entry in validators]
 
         async def invoke_one(index: int, entry: ChainEntry) -> None:
             try:
-                outcomes[index] = (await self._invoke(entry, params, state.payload), None)
+                outcomes[index] = await self._invoke(entry, params, state.payload)
             except Exception as exc:  # recorded per fail-open policy; cancellation propagates
-                outcomes[index] = (None, exc)
+                outcomes[index] = exc
+            state.in_flight.remove(entry.interceptor.name)
 
-        async with anyio.create_task_group() as tg:
+        try:
+            async with anyio.create_task_group() as tg:
+                for index, entry in enumerate(validators):
+                    tg.start_soon(invoke_one, index, entry)
+        finally:
+            # In a finally so a chain timeout keeps the verdicts that did arrive.
+            # In entry order so aborts are deterministic.
             for index, entry in enumerate(validators):
-                tg.start_soon(invoke_one, index, entry)
+                if index in outcomes:
+                    self._record_validation(entry, outcomes[index], result)
 
-        # Record in entry order so aborts are deterministic.
-        for entry, (invoke_result, error) in zip(validators, outcomes, strict=True):
-            audit = entry.effective_mode() == "audit"
-            if error is not None:
-                if audit or entry.effective_fail_open():
-                    logger.warning("validator %r failed open: %s", entry.interceptor.name, error)
-                    continue
-                self._abort(result, entry, f"validator failed: {error}", "validation", "validation_failed")
-                continue
-            if not isinstance(invoke_result, ValidationResult):
-                if audit or entry.effective_fail_open():
-                    logger.warning("validator %r returned a non-validation result; ignoring", entry.interceptor.name)
-                    continue
-                self._abort(
-                    result, entry, "validator returned a non-validation result", "validation", "validation_failed"
-                )
-                continue
+    def _record_validation(
+        self, entry: ChainEntry, outcome: AnyInvokeResult | Exception, result: ChainExecutionResult
+    ) -> None:
+        audit = entry.effective_mode() == "audit"
+        if not isinstance(outcome, ValidationResult):
+            failure = _describe_failure(outcome, "validation")
+            if audit or entry.effective_fail_open():
+                _log_tolerated(entry, failure)
+            else:
+                self._abort(result, entry, f"validator failed: {failure}", "validation", "validation_failed")
+            return
 
-            result.results.append(invoke_result)
-            self._tally(result.validation_summary, invoke_result)
-            if audit:
-                continue
-            if not invoke_result.valid and _blocking_severity(invoke_result):
-                reason = "validation failed"
-                if invoke_result.messages:
-                    reason = invoke_result.messages[0].message
-                self._abort(result, entry, reason, "validation", "validation_failed")
+        result.results.append(outcome)
+        severities = _severities(outcome)
+        result.validation_summary.errors += severities.count("error")
+        result.validation_summary.warnings += severities.count("warn")
+        result.validation_summary.infos += severities.count("info")
+        if not audit and "error" in severities:
+            self._abort(result, entry, _blocking_reason(outcome), "validation", "validation_failed")
 
     async def _run_mutators(
         self,
@@ -311,33 +351,28 @@ class Chain:
             if result.aborted_at is not None:
                 return
             audit = entry.effective_mode() == "audit"
-            state.in_flight = entry.interceptor.name
+            state.in_flight = [entry.interceptor.name]
+            outcome: AnyInvokeResult | Exception
             try:
-                invoke_result = await self._invoke(entry, params, state.payload)
+                outcome = await self._invoke(entry, params, state.payload)
             except Exception as exc:  # recorded per fail-open policy; cancellation propagates
-                if audit or entry.effective_fail_open():
-                    # A failed-open entry is no longer in flight; without this a
-                    # chain timeout in a later stage would be blamed on it.
-                    state.in_flight = None
-                    logger.warning("mutator %r failed open: %s", entry.interceptor.name, exc)
-                    continue
-                self._abort(result, entry, f"mutator failed: {exc}", "mutation", "mutation_failed")
-                return
+                outcome = exc
             # Cleared here (not in a finally) so a chain-timeout cancellation
             # still sees which mutator was in flight.
-            state.in_flight = None
+            state.in_flight = []
 
-            if not isinstance(invoke_result, MutationResult):
+            if not isinstance(outcome, MutationResult):
+                failure = _describe_failure(outcome, "mutation")
                 if audit or entry.effective_fail_open():
-                    logger.warning("mutator %r returned a non-mutation result; ignoring", entry.interceptor.name)
+                    _log_tolerated(entry, failure)
                     continue
-                self._abort(result, entry, "mutator returned a non-mutation result", "mutation", "mutation_failed")
+                self._abort(result, entry, f"mutator failed: {failure}", "mutation", "mutation_failed")
                 return
 
-            result.results.append(invoke_result)
+            result.results.append(outcome)
             # Audit mutators compute but never apply (shadow mutations).
-            if not audit and invoke_result.modified:
-                state.payload = invoke_result.payload
+            if not audit and outcome.modified:
+                state.payload = outcome.payload
 
     # -- Plumbing ------------------------------------------------------------
 
@@ -374,8 +409,9 @@ class Chain:
         if timeout_s is None:
             return await call()
         # The server enforces timeoutMs too; this guards against servers that don't.
-        with anyio.fail_after(timeout_s):
+        with anyio.move_on_after(timeout_s + _TIMEOUT_GRACE_S):
             return await call()
+        raise TimeoutError(f"no response within {invoke_params.timeout_ms}ms")
 
     @staticmethod
     def _abort(
@@ -390,36 +426,40 @@ class Chain:
         result.aborted_at = AbortInfo(interceptor=entry.interceptor.name, reason=reason, type=abort_type)
         result.status = status
 
-    @staticmethod
-    def _tally(summary: ValidationSummary, validation: ValidationResult) -> None:
-        severities: list[str]
-        if validation.messages:
-            severities = [message.severity for message in validation.messages]
-        elif validation.severity is not None:
-            severities = [validation.severity]
-        elif not validation.valid:
-            severities = ["error"]
-        else:
-            severities = []
-        for severity in severities:
-            if severity == "error":
-                summary.errors += 1
-            elif severity == "warn":
-                summary.warnings += 1
-            else:
-                summary.infos += 1
+
+def _severities(validation: ValidationResult) -> list[Severity]:
+    """The severities a result reports. The verdict and the summary both use this.
+
+    The SEP does not say which severity decides when they disagree (#51). Here
+    any "error" blocks, and an invalid result with no severity counts as one.
+    """
+    severities = [message.severity for message in validation.messages or []]
+    if validation.severity is not None and validation.severity not in severities:
+        severities.append(validation.severity)
+    if not severities and not validation.valid:
+        severities.append("error")
+    return severities
 
 
-def _blocking_severity(validation: ValidationResult) -> bool:
-    """Only severity "error" blocks; an invalid result without severity fails secure."""
-    if validation.severity is not None:
-        return validation.severity == "error"
-    if validation.messages:
-        return any(message.severity == "error" for message in validation.messages)
-    return True
+def _blocking_reason(validation: ValidationResult) -> str:
+    messages = validation.messages or []
+    errors = [message for message in messages if message.severity == "error"]
+    return next((message.message for message in errors or messages), "validation failed")
+
+
+def _describe_failure(outcome: AnyInvokeResult | Exception, expected: str) -> str:
+    if isinstance(outcome, Exception):
+        return str(outcome) or type(outcome).__name__
+    return f"expected a {expected} result, got {outcome.type!r}"
+
+
+def _log_tolerated(entry: ChainEntry, failure: str) -> None:
+    """The SEP: `failOpen` decides if an audit-mode failure is an error or a warning."""
+    level = logging.WARNING if entry.effective_fail_open() else logging.ERROR
+    logger.log(level, "%s interceptor %r failed: %s", entry.interceptor.type, entry.interceptor.name, failure)
 
 
 @dataclass
 class _ExecutionState:
     payload: Any
-    in_flight: str | None = None
+    in_flight: list[str] = field(default_factory=list)

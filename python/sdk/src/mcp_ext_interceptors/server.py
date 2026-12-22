@@ -12,17 +12,21 @@ Register every interceptor *before* constructing the `MCPServer`: the server
 snapshots the capability settings at construction time. Interceptors added
 later are still served by list/invoke but will not appear in `supportedEvents`.
 
-Note that on legacy-handshake connections (protocol 2025-11-25 and older) the
-wire schema has no `capabilities.extensions`, so the capability advertisement
-is dropped even though both methods keep working; clients should treat an
-absent capability as "unknown" and probe `interceptors/list`.
+On legacy-handshake connections (protocol 2025-11-25 and older), `mcp` before
+2.4.0 drops the capability advertisement even though both methods keep working.
+Clients should treat an absent capability as "unknown" and probe
+`interceptors/list`.
+
+A handler that raises is reported to the invoker without the exception text,
+which goes to the log. Raise `MCPError` to choose what the invoker sees.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, get_args
 
 import anyio
 from mcp.server.context import ServerRequestContext
@@ -63,6 +67,8 @@ from mcp_ext_interceptors.types import (
     matches_hooks,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class Interceptors(Extension):
     """Hosts registered interceptors on an MCP server.
@@ -90,6 +96,12 @@ class Interceptors(Extension):
         name = interceptor.info.name
         if name in self._by_name:
             raise ValueError(f"interceptor {name!r} is already registered")
+        # These parse as open strings from a peer, but a typo here is a bug.
+        if interceptor.info.mode not in get_args(Mode):
+            raise ValueError(f"interceptor {name!r} has unknown mode {interceptor.info.mode!r}")
+        for hook in interceptor.info.hooks:
+            if hook.phase not in get_args(Phase):
+                raise ValueError(f"interceptor {name!r} has unknown phase {hook.phase!r}")
         self._by_name[name] = interceptor
         return self
 
@@ -219,42 +231,40 @@ class Interceptors(Extension):
             context=params.context,
         )
         start = time.monotonic()
-        try:
-            if params.timeout_ms is not None:
-                # move_on_after rather than fail_after: only a deadline expiry
-                # becomes INTERCEPTOR_TIMEOUT; a TimeoutError raised by the
-                # handler itself is an ordinary execution failure below.
-                # cancel_called rather than cancelled_caught: the deadline is
-                # enforced even if the handler absorbs the cancellation.
-                with anyio.move_on_after(params.timeout_ms / 1000) as scope:
-                    result = await interceptor.handler(invocation)
-                if scope.cancel_called:
-                    raise MCPError(
-                        code=INTERCEPTOR_TIMEOUT,
-                        message="Interceptor execution timeout",
-                        data={"interceptor": params.name, "timeoutMs": params.timeout_ms, "phase": params.phase},
-                    )
-            else:
+        result: object = None
+        error: Exception | None = None
+        timeout_s = None if params.timeout_ms is None else params.timeout_ms / 1000
+        with anyio.move_on_after(timeout_s) as scope:
+            try:
                 result = await interceptor.handler(invocation)
-        except MCPError:
-            raise
-        except Exception as exc:
+            except Exception as exc:
+                error = exc
+        # The deadline holds even if the handler absorbed the cancellation, or
+        # blocked the event loop so that it was never delivered.
+        if scope.cancel_called or anyio.current_time() >= scope.deadline:
             raise MCPError(
-                code=INTERCEPTOR_MUTATION_FAILED,
-                message="Interceptor execution failed",
-                data={"interceptor": params.name, "reason": str(exc)},
-            ) from exc
-
-        expected_type = interceptor.info.type
-        if result.type != expected_type:
-            raise MCPError(
-                code=INTERCEPTOR_MUTATION_FAILED,
-                message="Interceptor execution failed",
-                data={
-                    "interceptor": params.name,
-                    "reason": f"handler returned a {result.type!r} result for a {expected_type!r} interceptor",
-                },
+                code=INTERCEPTOR_TIMEOUT,
+                message="Interceptor execution timeout",
+                data={"interceptor": params.name, "timeoutMs": params.timeout_ms, "phase": params.phase},
             )
+        if isinstance(error, MCPError):
+            raise error
+        if error is not None:
+            # The SEP says to log detailed errors, not return them.
+            logger.error("interceptor %r failed", params.name, exc_info=error)
+            raise _execution_failed(params.name, "handler raised an exception")
 
-        duration_ms = (time.monotonic() - start) * 1000
+        expected = ValidationResult if interceptor.info.type == TYPE_VALIDATION else MutationResult
+        if not isinstance(result, expected):
+            raise _execution_failed(params.name, f"handler returned {type(result).__name__}, not {expected.__name__}")
+
+        duration_ms = round((time.monotonic() - start) * 1000)
         return result.model_copy(update={"interceptor": params.name, "phase": params.phase, "duration_ms": duration_ms})
+
+
+def _execution_failed(name: str, reason: str) -> MCPError:
+    return MCPError(
+        code=INTERCEPTOR_MUTATION_FAILED,
+        message="Interceptor execution failed",
+        data={"interceptor": name, "reason": reason},
+    )
