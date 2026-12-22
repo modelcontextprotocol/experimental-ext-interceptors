@@ -128,6 +128,8 @@ class ChainExecutionParams:
     context: InvocationContext | None = None
 
     def __post_init__(self) -> None:
+        if self.phase not in get_args(Phase):
+            raise ValueError(f"unknown phase {self.phase!r}")
         if self.direction not in get_args(Direction):
             raise ValueError(f"unknown direction {self.direction!r}")
         if self.timeout_ms is not None and not (self.timeout_ms > 0 and math.isfinite(self.timeout_ms)):
@@ -460,7 +462,7 @@ def _blocking_reason(validation: ValidationResult) -> str:
 def _describe_failure(outcome: object, expected: str) -> str:
     if isinstance(outcome, ValidationError):
         problems = [f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in outcome.errors()]
-        return f"invalid {expected} result: {'; '.join(problems)}"
+        return f"invalid {outcome.title}: {'; '.join(problems)}"
     if isinstance(outcome, Exception):
         return str(outcome) or type(outcome).__name__
     return f"expected a {expected} result, got {getattr(outcome, 'type', type(outcome).__name__)!r}"

@@ -79,7 +79,7 @@ async def invoke_interceptor(
             phase=phase,
             payload=payload,
             config=config,
-            timeout_ms=None if timeout_ms is None else math.ceil(timeout_ms),
+            timeout_ms=math.ceil(timeout_ms) if timeout_ms is not None and math.isfinite(timeout_ms) else timeout_ms,
             context=context,
         )
     )

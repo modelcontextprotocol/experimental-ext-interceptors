@@ -6,6 +6,7 @@
 
 import functools
 
+import anyio.to_thread
 import pytest
 from pydantic import ValidationError
 
@@ -278,6 +279,15 @@ class TestAuthorApi:
             return self._ok(inv)
 
         Validator(info=self._info("validation"), handler=wrapped)
+
+        def sync_check(inv: Invocation) -> ValidationResult:
+            return ValidationResult(valid=True)
+
+        @functools.wraps(sync_check)
+        async def in_thread(inv: Invocation) -> ValidationResult:
+            return await anyio.to_thread.run_sync(sync_check, inv)
+
+        Validator(info=self._info("validation"), handler=in_thread)
         with pytest.raises(ValueError, match="must be an async function"):
             Validator(info=self._info("validation"), handler=Check)  # type: ignore[arg-type]
 

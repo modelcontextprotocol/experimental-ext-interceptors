@@ -467,7 +467,9 @@ def test_timeouts_must_be_positive() -> None:
             ChainExecutionParams(event="tools/call", phase="request", direction="sending", payload={}, timeout_ms=value)
 
 
-def test_unknown_direction_rejected() -> None:
+def test_unknown_direction_and_phase_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown phase 'Request'"):
+        ChainExecutionParams(event="tools/call", phase="Request", payload={}, direction="sending")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unknown direction 'recieving'"):
         ChainExecutionParams(event="tools/call", phase="request", payload={}, direction="recieving")  # type: ignore[arg-type]
 
@@ -615,7 +617,7 @@ async def test_modified_without_payload_is_a_mutation_failure() -> None:
     )
     assert result.status == "mutation_failed"
     assert result.aborted_at is not None
-    assert result.aborted_at.reason == "mutator failed: invalid mutation result: payload: Field required"
+    assert result.aborted_at.reason == "mutator failed: invalid MutationResult: payload: Field required"
 
 
 @pytest.mark.parametrize(("fail_open", "level"), [(True, logging.WARNING), (False, logging.ERROR)])

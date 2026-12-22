@@ -7,6 +7,7 @@
 import pytest
 from mcp.client.client import Client
 from mcp.server import MCPServer
+from pydantic import ValidationError
 
 from mcp_ext_interceptors.client import invoke_interceptor, list_interceptors, read_interceptors_capability
 from mcp_ext_interceptors.interceptor import Invocation
@@ -33,6 +34,15 @@ async def test_helpers_accept_session_target() -> None:
         assert [i.name for i in listed.interceptors] == ["ok"]
         result = await invoke_interceptor(client.session, name="ok", event="tools/call", phase="request", payload=None)
         assert isinstance(result, ValidationResult)
+
+
+@pytest.mark.parametrize("timeout_ms", [0, float("inf"), float("nan")])
+async def test_bad_timeout_rejected_before_sending(timeout_ms: float) -> None:
+    async with Client(MCPServer("t", extensions=[build_extension()])) as client:
+        with pytest.raises(ValidationError):
+            await invoke_interceptor(
+                client, name="ok", event="tools/call", phase="request", payload=None, timeout_ms=timeout_ms
+            )
 
 
 class TestReadCapability:

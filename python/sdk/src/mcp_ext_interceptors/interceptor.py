@@ -50,14 +50,18 @@ ValidatorHandler = Callable[[Invocation], Awaitable[ValidationResult]]
 MutatorHandler = Callable[[Invocation], Awaitable[MutationResult]]
 
 
+def _is_async(fn: Any) -> bool:
+    if inspect.isclass(fn):
+        return False
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+
+
 def _require_async(name: str, handler: Any) -> None:
     fn = handler
     while isinstance(fn, functools.partial):
         fn = fn.func
-    fn = inspect.unwrap(fn)  # a plain functools.wraps wrapper around an async function is fine
-    if inspect.isclass(fn) or not (
-        inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
-    ):
+    # Also accept a plain functools.wraps wrapper that returns an async function's coroutine.
+    if not (_is_async(fn) or _is_async(inspect.unwrap(fn))):
         raise ValueError(f"handler for interceptor {name!r} must be an async function")
 
 
