@@ -833,7 +833,7 @@ Interceptor invocation errors follow standard JSON-RPC error format:
 > **Execution Model Summary:**
 >
 > - **Sending**: Mutate → Validate → Sink → Send. A mutation error MUST halt execution before validation or sinks run.
-> - **Receiving**: Validate → Sink → Mutate → Process. A validation error MUST prevent sinks and mutations from running.
+> - **Receiving**: Validate → Mutate → Sink → Process. A validation error MUST prevent mutations and sinks from running; a mutation error MUST halt execution before sinks run.
 > - **Mutations**: Sequential by `priorityHint` (alphabetical tie-break). MUST be atomic — all mutations succeed or none apply.
 > - **Validations**: Parallel. Only `severity: "error"` blocks; `"warn"` and `"info"` MUST NOT block.
 > - **Sinks**: Parallel, fire-and-forget. MUST NOT block execution regardless of result or failure.
@@ -860,12 +860,12 @@ Mutate (sequential) → Validate (parallel) → Sink (parallel, fire-and-forget)
 **Receiving Data (Server ← Client or Client ← Server):**
 
 ```
-Receive → Validate (parallel) → Sink (parallel, fire-and-forget) → Mutate (sequential)
+Receive → Validate (parallel) → Mutate (sequential) → Sink (parallel, fire-and-forget) → Process
 ```
 
 - Validations MUST run first as a security barrier (can block)
-- Sinks MUST run after validations pass, in parallel, and MUST NOT block subsequent mutations
 - Mutations MUST run only after all validations pass
+- Sinks MUST run only after all mutations succeed, receive the mutated (e.g., sanitized) payload, run in parallel, and MUST NOT block processing. This ensures sinks cannot bypass sanitizing mutations such as PII redaction
 
 Implementations MUST follow this trust-boundary-aware ordering when executing interceptors to ensure validation guards every boundary crossing.
 
