@@ -135,7 +135,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 >
 > Example of MCP Lifecycle Events include when `tools/call` is invoked, when `resources/read` returns data, or when `sampling/createMessage` is requested.
 
-An **Interceptor** is an MCP primitive that provides governance for context operations through validation or mutation logic. Like tools, prompts, and resources, interceptors are discoverable, and hosted on MCP servers. Interceptors are always invoked over an MCP transport using `interceptors/list` and `interceptor/invoke`; this SEP defines no in-process interceptor API. The expected deployment is out of process, as a stdio or Streamable HTTP MCP server. An SDK MAY connect to an Interceptor Server over an in-memory transport, for example for testing or embedding, and the wire contract is unchanged.
+An **Interceptor** is an MCP primitive that validates, transforms, or reacts to context operations. Like tools, prompts, and resources, interceptors are discoverable, and hosted on MCP servers. Interceptors are always invoked over an MCP transport using `interceptors/list` and `interceptor/invoke`; this SEP defines no in-process interceptor API. The expected deployment is out of process, as a stdio or Streamable HTTP MCP server. An SDK MAY connect to an Interceptor Server over an in-memory transport, for example for testing or embedding, and the wire contract is unchanged.
 
 An MCP server that hosts interceptors is an **Interceptor Server**. An Interceptor Server SHOULD NOT also expose tools, prompts, or resources. Co-hosting is permitted; the recommendation exists because a server that does both is harder to place in a deployment and to keep out of the request path. An Interceptor Server sits beside the client, server, or proxy that invokes it and is not in the request path between a client and the server whose traffic is being intercepted.
 
@@ -613,6 +613,15 @@ See [Execution Model](#execution-model) for sink execution semantics.
         type: "sink",
         hooks: [
           { events: ["llm/completion"], phase: "response" }
+        ]
+      },
+      {
+        name: "activity-indicator",
+        version: "1.0.0",
+        description: "Shows which tool the agent is using",
+        type: "sink",
+        hooks: [
+          { events: ["tools/call"], phase: "request" }
         ]
       }
     ]
@@ -1141,7 +1150,7 @@ The orchestration pattern is as follows:
 1. **Discover:** Call `interceptors/list` on one or more MCP servers to collect all registered interceptors.
 2. **Select and Resolve Policy:** From the discovered interceptors, take the set the invoker has chosen to apply. For each selected interceptor, merge `overrides` with interceptor defaults (overrides take precedence). Exclude any interceptor whose declared `hooks`, or narrowed override `hooks` if present, do not match the current event/phase.
 3. **Sort:** Order mutations by resolved `priorityHint` (ascending, with alphabetical tie-breaking by interceptor name).
-4. **Order by Trust Boundary:** Apply the trust-boundary-aware execution model — mutations before validations when sending, validations before mutations when receiving.
+4. **Order by Trust Boundary:** Apply the trust-boundary-aware execution model — mutations before validations when sending, validations before mutations when receiving. Sinks run last in both directions.
 5. **Execute:** Call `interceptor/invoke` on the appropriate MCP server for each interceptor, applying resolved `failOpen`, `mode`, and `timeoutMs`. Mutations MUST be invoked sequentially (each receiving the output of the previous). Validations MAY be invoked in parallel. Sinks MUST be dispatched without awaiting their completion. The invoker MAY also impose an aggregate timeout covering all validators and mutators applied to one operation; if it is exceeded, the invoker MUST cancel the remaining validator and mutator invocations and treat the operation as timed out. Sinks MUST be excluded from any aggregate timeout.
 6. **Aggregate:** Collect all validator and mutator results, assembling the final payload and validation summary. Sink results, if collected, MUST be consumed asynchronously and MUST NOT delay the operation.
 
@@ -1163,7 +1172,7 @@ interface InterceptorOverrides {
   /**
    * Override mutation ordering priority.
    * Takes precedence over the interceptor's declared priorityHint default.
-   * Ignored for validation interceptors.
+   * Ignored for validation and sink interceptors.
    */
   priorityHint?: number | { request?: number; response?: number };
 
@@ -1172,6 +1181,7 @@ interface InterceptorOverrides {
    * Takes precedence over the interceptor's declared mode default.
    * - "active": Normal blocking / transforming behavior
    * - "audit": Non-blocking operation (log-only for validators, shadow for mutators)
+   * Sinks have no audit mode (see Sink).
    */
   mode?: "active" | "audit";
 
@@ -1338,6 +1348,7 @@ CLIENT REQUEST (Sending):
   → Mutate: pii-redactor (-1000), content-filter (-500), format-normalizer (100)
   → Result: { email: "[EMAIL]", ssn: "[SSN]" }
   → Validate & Observe: client-validator ✓, audit-logger ✓
+  → Sink: activity-indicator (dispatched, not awaited)
   → Send across TRUST BOUNDARY
 
 SERVER REQUEST (Receiving):
@@ -1599,8 +1610,10 @@ The original draft of this SEP used the name `observability` for this third type
 
 Execution order is trust-boundary-aware:
 
-- **Sending**: Mutate → Validate → Send (prepare data, verify before crossing)
-- **Receiving**: Validate → Mutate → Process (security barrier, then process)
+- **Sending**: Mutate → Validate → Sink → Send (prepare data, verify before crossing)
+- **Receiving**: Validate → Mutate → Sink → Process (security barrier, then process)
+
+Sinks run last in both directions, so they see the payload that will actually be sent or processed.
 
 This ensures validation guards all boundary crossings, enabling zero-trust architecture and future cryptographic verification. Alternative (same order for all phases) rejected because validation must be first when receiving untrusted data.
 
