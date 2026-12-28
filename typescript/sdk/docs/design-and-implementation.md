@@ -63,7 +63,9 @@ Per SEP-2624 (with terminology clarified for this SDK):
 
 - **Chain execution** calls **`interceptors/list`** on one or more interceptor hosts, then **`interceptor/invoke`** on the host that registered each interceptor, following the SEP trust-boundary-aware ordering:
   - **Request (sending):** mutations (sequential by ascending `priorityHint`, name tie-break) → validations (parallel) → sinks (fire-and-forget).
-  - **Response (receiving):** validations (parallel) → sinks (fire-and-forget) → mutations (sequential).
+  - **Response (receiving):** validations (parallel) → mutations (sequential) → sinks (fire-and-forget).
+  - **Sinks** are not awaited. The chain-aggregate `timeoutMs` and the caller's signal do not apply to them, only their own `timeoutMs` (30 seconds by default). Their outcomes are on `sinkResults`, not `results`. Closing `InterceptingMcpClient` or disposing the gateway waits for them.
+  - `finalPayload` is set only when the chain succeeds. A validator or mutator that returns a result of the wrong type counts as failed. A mutator may return a validation result.
 - **`mode`:** `active` vs `audit` (shadow validation / mutation). **`failOpen`:** whether failures allow the message to proceed (per SEP rules).
 - **Overrides (capability vs policy):** each chain entry may carry invoker-declared `InterceptorOverrides` (`failOpen`, `priorityHint`, `mode`, `timeoutMs`, hook narrowing) that take precedence over the interceptor's declared defaults. Override hooks may only narrow declared hooks; widening is rejected with `InterceptorOverrideHookError` per the SEP MUST. Pass overrides per entry to `executeInterceptorChain`, or keyed by interceptor name via `executeInterceptorChainOnClients` / `InterceptorChainRunner` options. A per-entry `timeoutMs` cancels just that invoke and routes through resolved `failOpen`; the chain-aggregate `timeoutMs` on `ExecuteChainRequestParams` cancels the whole chain with status `timeout`.
 
@@ -494,7 +496,7 @@ The SEP defines chain orchestration across **N MCP servers**:
 
 1. **Discover** — `interceptors/list` on one or more servers  
 2. **Merge & sort** — one combined chain (`priorityHint` ascending, name tie-break for mutations)  
-3. **Order by trust boundary** — request: mutations → validations → sinks; response: validations → sinks → mutations  
+3. **Order by trust boundary** — request: mutations → validations → sinks; response: validations → mutations → sinks  
 4. **Execute** — `interceptor/invoke` on the **host that owns** each interceptor  
 
 Both reference SDKs already implement step 3–4 for a **single flat interceptor list** (`InterceptorChainOrchestrator` / `executeInterceptorChain`).  
@@ -505,8 +507,8 @@ Previously, **multi-host** callers used `InterceptorChainRunner`, which ran a **
 
 | Piece | Role |
 |-------|------|
-| `executeInterceptorChain` | Unchanged — SEP execution model for one descriptor list + `invoker` |
-| `executeInterceptorChainOnClient` | Unchanged surface — delegates to multi-host helper with one client |
+| `executeInterceptorChain` | SEP execution model for one descriptor list + `invoker` |
+| `executeInterceptorChainOnClient` | Delegates to multi-host helper with one client |
 | **`executeInterceptorChainOnClients`** | **New** — list each host → merge entries → `executeInterceptorChain` with routed `invoke` |
 | `listInterceptorChainEntries` / `mergeInterceptorChainEntries` | **New** — discover + duplicate-name policy |
 | `InterceptorChainRunner` | **Updated** — uses `executeInterceptorChainOnClients` instead of per-host full chains |

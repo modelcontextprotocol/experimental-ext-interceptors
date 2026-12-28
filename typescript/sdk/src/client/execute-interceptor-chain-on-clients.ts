@@ -1,6 +1,6 @@
 // Copyright 2025 The MCP Interceptors Authors. All rights reserved.
 
-import { executeInterceptorChain } from './chain-orchestrator.js';
+import { executeInterceptorChain, type InterceptorChainExecution } from './chain-orchestrator.js';
 import { invokeInterceptor } from './client-extensions.js';
 import type { InterceptorChainHost, MergeInterceptorChainEntriesOptions } from './interceptor-chain-entry.js';
 import {
@@ -11,7 +11,6 @@ import {
 import type {
   ChainInterceptorEntry,
   ExecuteChainRequestParams,
-  InterceptorChainResult,
   InterceptorOverrides,
 } from '../protocol/types.js';
 
@@ -30,7 +29,7 @@ export async function executeInterceptorChainOnClients(
   hosts: InterceptorChainHost[],
   params: ExecuteChainRequestParams,
   options?: ExecuteInterceptorChainOnClientsOptions,
-): Promise<InterceptorChainResult> {
+): Promise<InterceptorChainExecution> {
   const listed = await listInterceptorChainEntries(hosts, { event: params.event });
   const entries = mergeInterceptorChainEntries(listed, {
     duplicateNamePolicy: options?.duplicateNamePolicy,

@@ -105,6 +105,9 @@ if (chainResult.abortedAt) {
 for (const r of chainResult.results) {
   console.log(`    ${(r.interceptor ?? '?').padEnd(20)} type=${r.type.padEnd(12)} duration=${r.durationMs ?? 0}ms`);
 }
+for (const r of await chainResult.sinkResults) {
+  console.log(`    ${(r.interceptor ?? '?').padEnd(20)} type=${r.type.padEnd(12)} recorded=${r.recorded}`);
+}
 if (chainResult.finalPayload !== undefined) {
   console.log(`  Final payload: ${JSON.stringify(chainResult.finalPayload)}`);
 }

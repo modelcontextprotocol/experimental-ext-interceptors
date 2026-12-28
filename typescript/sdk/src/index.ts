@@ -69,6 +69,7 @@ export {
 export {
   executeInterceptorChain,
   matchesEvent,
+  type InterceptorChainExecution,
   type InterceptorInvoker,
 } from './client/chain-orchestrator.js';
 
